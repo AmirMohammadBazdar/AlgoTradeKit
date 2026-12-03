@@ -35,6 +35,14 @@ What to try
    it in this browser, `RESET` brings the program's layout back (v1.3.0). Open
    the page on a phone held upright: the two lower charts stack, one under the
    other; turned sideways they are side by side again.
+10. Point at a candle (v1.3.1). The price axis shows the price under the pointer,
+    in the symbol's own decimals, and the other charts' crosshairs take the same
+    price; the legend at the top reads that candle's O H L C V. Hold **Shift**: the
+    crosshair snaps to the nearest of the candle's open, high, low and close. Draw a
+    trend line (the line tool) with Shift held, and both its ends land on candle
+    prices. `🧲` in the toolbar keeps the magnet on without Shift (a phone has none),
+    on every chart of the page; your browser keeps it for the next visit. A
+    horizontal line you draw shows its price on the price axis, in its colour.
 """
 from __future__ import annotations
 
