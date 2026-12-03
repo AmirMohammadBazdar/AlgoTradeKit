@@ -3334,3 +3334,516 @@ out.reset = [rows(), document.body._cls.has('stacked'), saved().rows.upright || 
     assert result["wideRows"] == [["v3"], ["v1"], ["v2"]]
     assert result["uprightAgain"] == [[["v1"], ["v2", "v3"]], False]
     assert result["reset"] == [[["v1"], ["v2", "v3"]], True, None, [["v3"], ["v1"], ["v2"]]]
+
+
+
+# ---------------------------------------------------------------------------
+# index.html / page.html — the chart's prices and the pointer (v1.3.1)
+# ---------------------------------------------------------------------------
+# XAUUSD 1m: ten candles 10 px apart, 40 px to the dollar, 3910 at the top. Candle 5
+# is the 14:00 candle of 3 November (O 3905.86 H 3906.86 L 3904.00 C 3904.57).
+
+# A chart that keeps the options it was made with and given; a candle series that
+# keeps its price lines and, as lightweight-charts does, moves the crosshair again
+# from where the pointer is whenever a candle is drawn; a pen on the preview canvas.
+_POINTER_HARNESS = _EDIT_HARNESS + """
+ctx.__lastCross = null;
+const _plainChart = ctx.LightweightCharts.createChart;
+ctx.LightweightCharts = autoStub('LightweightCharts', {createChart: (el, opts) => {
+  const chart = _plainChart(el, opts);
+  chart._made = opts || {};
+  chart._applied = [];
+  chart.applyOptions = o => { chart._applied.push(o); };
+  chart._crossAt = null;
+  chart.setCrosshairPosition = (price, time) => { chart._crossAt = [price, time]; };
+  chart.addCandlestickSeries = o => {
+    const series = autoStub('candles');
+    const rec = {made: o || {}, applied: [], lines: []};
+    series.applyOptions = more => { rec.applied.push(more); };
+    series.createPriceLine = opts => {
+      const line = {opts: Object.assign({}, opts), removed: false,
+                    applyOptions(more) { Object.assign(this.opts, more); }};
+      rec.lines.push(line);
+      return line;
+    };
+    series.removePriceLine = line => { if (line) line.removed = true; };
+    const draw = series.update;
+    series.update = bar => {
+      draw(bar);
+      if (ctx.__lastCross) chart._cbs.cross.forEach(cb => cb(ctx.__lastCross));
+    };
+    chart._candles = rec;
+    return series;
+  };
+  return chart;
+}});
+ctx.__ghostCalls = [];
+ctx.__ghost = new Proxy({}, {
+  get: (t, k) => (k in t ? t[k] : (...a) => { ctx.__ghostCalls.push([String(k), ...a]); }),
+  set: (t, k, v) => { t[k] = v; return true; },
+});
+document.getElementById('ghost-cv').getContext = () => ctx.__ghost;
+"""
+
+_POINTER_SETUP = """
+const T0 = 1793700000, T = i => T0 + i * 60;
+const bars = [];
+for (let i = 0; i < 10; i++)
+  bars.push({time: T(i), open: 3905, high: 3906, low: 3904, close: 3905.5, volume: 100 + i});
+bars[5] = {time: T(5), open: 3905.86, high: 3906.86, low: 3904.00, close: 3904.57, volume: 175};
+bars[7] = {time: T(7), open: 3902.10, high: 3903.40, low: 3900.90, close: 3901.30, volume: 120};
+bars[9] = {time: T(9), open: 3901.30, high: 3902.00, low: 3900.20, close: 3900.80, volume: 90};
+const yOf = p => (3910 - p) * 40, priceAt = y => 3910 - y / 40;
+const r2 = v => Math.round(v * 100) / 100;
+ev('ws = {readyState: 1, send: m => globalThis.__sent.push(JSON.parse(m))}');
+const chart = () => mainChartStub();
+const init = (extra = {}) => {
+  ev('handleMsg')(Object.assign({type: 'init', title: 'XAUUSD', bars, indicators: [],
+    drawings: [], pricePrecision: 2, sourceTimeframe: '1m', timeframes: ['1m']}, extra));
+  const c = chart();
+  c._state.barTimes = bars.map(b => b.time);
+  const scale = c.timeScale();
+  // as lightweight-charts answers: a time only where there is a candle
+  scale.coordinateToTime = x => {
+    const i = Math.round(x / 10);
+    return i >= 0 && i < bars.length ? bars[i].time : null;
+  };
+  scale.coordinateToLogical = x => x / 10;
+  const series = ev('mainSeries');
+  series.priceToCoordinate = p => yOf(p);
+  series.coordinateToPrice = y => priceAt(y);
+};
+// the pointer over candle i at price p, as lightweight-charts reports it; its own
+// move again, on a candle drawn, comes without the pointer's event
+const cross = (i, p, shift = false) => {
+  const param = {time: i >= 0 && i < bars.length ? bars[i].time : undefined, logical: i,
+                 point: {x: i * 10, y: yOf(p)}, seriesData: new Map(),
+                 sourceEvent: {shiftKey: shift}};
+  ctx.__lastCross = Object.assign({}, param, {sourceEvent: undefined});
+  chart()._cbs.cross.forEach(cb => cb(param));
+};
+const leave = () => {
+  ctx.__lastCross = null;
+  chart()._cbs.cross.forEach(cb => cb({time: undefined, point: undefined, seriesData: new Map()}));
+};
+const lines = () => chart()._candles.lines.filter(l => !l.removed);
+const axis = () => lines().filter(l => l.opts.lineVisible === false)
+  .map(l => [r2(l.opts.price), l.opts.color]);
+const magnet = () => lines().filter(l => l.opts.lineVisible === true).map(l => l.opts.price);
+const horz = () => {
+  const set = chart()._applied.filter(o => o.crosshair && o.crosshair.horzLine);
+  return set.length ? set[set.length - 1].crosshair.horzLine : null;
+};
+const legend = id => document.getElementById(id).innerHTML.replace(/<[^>]+>/g, '');
+const stream = bar => ev('handleMsg')({type: 'stream', bar});
+const press = (x, y) => ctx.__fireOn('draw-cv', 'mousedown',
+  {button: 0, clientX: x, clientY: y, stopPropagation() {}});
+const dragTo = (x, y) => fire('mousemove', document.body, {clientX: x, clientY: y});
+const release = () => fire('mouseup', document.body);
+"""
+
+
+def _pointer(body: str, extra_globals: str = "") -> dict:
+    return _run(CHART_HTML, _POINTER_SETUP + body, extra_globals=_POINTER_HARNESS + extra_globals)
+
+
+_T2, _T4, _T5, _T7, _T9 = (1793700000 + 60 * i for i in (2, 4, 5, 7, 9))
+
+
+def test_the_axis_shows_the_pointers_price_and_a_streamed_candle_moves_nothing():
+    result = _pointer("""
+init();
+out.modes = [chart()._made.crosshair.mode, ev('LIGHT').crosshair.mode];
+out.libraryLabelHidden = chart()._applied.some(o => o.crosshair && o.crosshair.horzLine
+  && o.crosshair.horzLine.labelVisible === false);
+out.legendBefore = legend('oi-c');                 // the newest candle, until the pointer comes
+cross(5, 3906.71);
+out.legendOn = ['oi-o', 'oi-c', 'oi-v'].map(legend);
+// a minute from the feed: the newest candle grows, then the next one opens; each time
+// the library moves its crosshair again from where the pointer is
+for (let s = 1; s <= 6; s++)
+  stream({time: T(9), open: 3901.3, high: 3902 + s, low: 3900.2, close: 3901 + s, volume: 90 + s});
+stream({time: T(10), open: 3907, high: 3907.5, low: 3906.5, close: 3907.2, volume: 3});
+out.pageLines = lines().length;                    // no label of the page's own, at no close
+out.legendAfter = legend('oi-c');
+leave();
+out.legendLeft = legend('oi-c');                   // the pointer left: the newest candle
+stream({time: T(10), open: 3907, high: 3908, low: 3906.5, close: 3907.9, volume: 4});
+out.legendFollows = legend('oi-c');
+""")
+    assert result["topLevelError"] is None
+    assert result["modes"] == [0, 0]  # Normal: the crosshair at the pointer
+    assert result["libraryLabelHidden"] is False  # its label shows the pointer's price
+    assert result["legendBefore"] == "C 3,900.80"
+    assert result["legendOn"] == ["O 3,905.86", "C 3,904.57", "V 175"]
+    assert result["pageLines"] == 0
+    assert result["legendAfter"] == "C 3,904.57"  # still the candle under the pointer
+    assert result["legendLeft"] == "C 3,907.20"
+    assert result["legendFollows"] == "C 3,907.90"
+
+
+def test_shift_snaps_the_crosshair_to_the_nearest_of_the_candles_four_prices():
+    result = _pointer("""
+init();
+cross(5, 3906.71, true);                  // nearest: the high, 3906.86
+out.shift = [magnet(), horz()];
+cross(5, 3904.2, true);                   // the low, 3904.00
+out.low = magnet();
+cross(5, 3904.4, true);                   // the close, 3904.57
+out.close = magnet();
+cross(5, 3906.71, false);                 // Shift let go: the price under the pointer
+out.free = [magnet(), horz()];
+fire('keydown', document.body, {key: 'Shift'});      // Shift pressed, the pointer still
+out.keyDown = magnet();
+fire('keyup', document.body, {key: 'Shift'});
+out.keyUp = magnet();
+fire('keydown', document.body, {key: 'Shift'});
+fire('blur', document.body);                         // the window lost the keys
+out.blur = magnet();
+cross(15, 3901.1, true);                  // past the last candle: the last one's prices
+out.pastLast = magnet();
+stream({time: T(9), open: 3901.3, high: 3902, low: 3900.2, close: 3901.05, volume: 91});
+out.streamed = magnet();                  // the snapped price follows that candle
+leave();
+out.left = [magnet(), horz()];
+""")
+    assert result["topLevelError"] is None
+    assert result["shift"] == [[3906.86], {"visible": False, "labelVisible": False}]
+    assert result["low"] == [3904.0]
+    assert result["close"] == [3904.57]
+    assert result["free"] == [[], {"visible": True, "labelVisible": True}]
+    assert result["keyDown"] == [3906.86]
+    assert result["keyUp"] == []
+    assert result["blur"] == []
+    assert result["pastLast"] == [3901.3]  # candle 9's open
+    assert result["streamed"] == [3901.05]  # ... and now its close
+    assert result["left"] == [[], {"visible": True, "labelVisible": True}]
+
+
+def test_a_trend_line_placed_with_shift_lands_on_candle_prices_and_a_drag_does_too():
+    result = _pointer("""
+init();
+const click = (x, y, shift) =>
+  ctx.__fireOn('panes', 'click', {clientX: x, clientY: y, shiftKey: shift});
+const trend = n => Object.values(ev('drawings')).filter(d => d.type === 'trendline')[n];
+ev('setTool')('tline');
+click(50, yOf(3906.71), true);                      // candle 5: its high
+ctx.__fireOn('panes', 'mousemove', {clientX: 68, clientY: yOf(3901.9), shiftKey: true});
+const to = ctx.__ghostCalls.filter(c => c[0] === 'lineTo').slice(-1)[0];
+out.preview = [to[1], r2(priceAt(to[2]))];          // the preview reaches the snapped point
+click(68, yOf(3901.9), true);                       // candle 7: its open, 3902.10
+const a = trend(0);
+out.withShift = [a.time1, a.price1, a.time2, a.price2];
+ev('setTool')('tline');
+click(20, yOf(3904.53), false);                     // Shift let go: the pointer's price
+click(38, yOf(3908.31), false);
+const b = trend(1);
+out.free = [b.time1, r2(b.price1), b.time2, r2(b.price2)];
+// the first line's end dragged with Shift to candle 9, near its low (3900.20)
+press(70, yOf(3902.1));
+dragTo(88, yOf(3900.4));
+fire('mousemove', document.body, {clientX: 88, clientY: yOf(3900.4), shiftKey: true});
+release();
+out.dragged = [a.time2, a.price2];
+// moved whole by its middle, with Shift: it keeps its shape, a dollar lower
+press(70, yOf((3906.86 + 3900.2) / 2));
+fire('mousemove', document.body, {clientX: 70, clientY: yOf((3906.86 + 3900.2) / 2 - 1),
+                                   shiftKey: true});
+release();
+out.moved = [r2(a.price1), r2(a.price2)];
+""")
+    assert result["topLevelError"] is None
+    assert result["preview"] == [70, 3902.1]
+    assert result["withShift"] == [_T5, 3906.86, _T7, 3902.1]
+    assert result["free"] == [_T2, 3904.53, _T4, 3908.31]
+    assert result["dragged"] == [_T9, 3900.2]
+    assert result["moved"] == [3905.86, 3899.2]
+
+
+def test_a_horizontal_line_dragged_with_shift_takes_a_candle_price():
+    result = _pointer("""
+init({drawings: [{type: 'hline', id: 'h', price: 3908, color: '#ef5350', lineWidth: 1,
+                  lineStyle: 0, label: '', locked: false, source: 'user'}]});
+press(50, yOf(3908));
+fire('mousemove', document.body, {clientX: 50, clientY: yOf(3906.71), shiftKey: true});
+release();
+out.price = ev('drawings').h.price;
+out.axis = axis();
+""")
+    assert result["topLevelError"] is None
+    assert result["price"] == 3906.86
+    assert result["axis"] == [[3906.86, "#ef5350"]]
+
+
+def test_the_magnet_button_is_kept_by_the_browser_and_read_again_on_a_relay():
+    result = _pointer(
+        """
+init();
+(docListeners.mouseover || []).forEach(fn => fn({}));      // the pointer on this chart
+ctx.__toParent.length = 0;
+ev('toggleMagnet')();
+out.stored = ctx.__store['atk.chart.magnet.v1'];
+out.on = document.getElementById('magnet-btn')._cls.has('on');
+out.told = ctx.__toParent.filter(m => m.t === 'style').length;
+cross(5, 3906.71, false);                                   // on without Shift
+out.snapped = magnet();
+// another chart of the page turned it off: the page relays its {t: 'style'}
+ctx.__store['atk.chart.magnet.v1'] = '0';
+(docListeners.message || []).forEach(fn =>
+  fn({source: ctx.window.parent, data: {t: 'style'}}));
+out.afterRelay = [ev('magnetLocked'), document.getElementById('magnet-btn')._cls.has('on'),
+                  magnet()];
+""",
+        extra_globals=_STORAGE + _EMBED_SYNC,
+    )
+    assert result["topLevelError"] is None
+    assert result["stored"] == "1" and result["on"] is True
+    assert result["told"] == 1
+    assert result["snapped"] == [3906.86]
+    assert result["afterRelay"] == [False, False, []]
+
+
+def test_a_page_opened_with_the_magnet_kept_on_starts_with_it():
+    result = _pointer(
+        """
+init();
+out.locked = ev('magnetLocked');
+out.on = document.getElementById('magnet-btn')._cls.has('on');
+""",
+        extra_globals=_STORAGE + "ctx.__store['atk.chart.magnet.v1'] = '1';\n",
+    )
+    assert result["topLevelError"] is None
+    assert result["locked"] is True and result["on"] is True
+    html = CHART_HTML.read_text(encoding="utf-8")
+    assert (
+        '<button class="tb" id="magnet-btn" onclick="toggleMagnet()"\n          title='
+        '"Magnet — snap to the candle\'s open, high, low or close (or hold Shift)">🧲'
+        "</button>"
+    ) in html
+
+
+def test_a_page_hears_the_pointers_price_and_nothing_from_the_feed():
+    result = _pointer(
+        """
+init();
+ctx.__toParent.length = 0;
+cross(5, 3906.71, true);                  // the pointer is not on this chart: no magnet here
+out.elsewhere = magnet();
+(docListeners.mouseover || []).forEach(fn => fn({}));    // now it is
+ctx.__toParent.length = 0;
+const sent = () => ctx.__toParent.filter(m => m.t === 'crosshair')
+  .map(m => [m.time, r2(m.price)]);
+cross(5, 3906.71);
+out.sent = sent();
+ctx.__toParent.length = 0;
+stream({time: T(9), open: 3901.3, high: 3902, low: 3900.2, close: 3901.6, volume: 91});
+out.afterFeed = ctx.__toParent.filter(m => /^crosshair/.test(m.t)).length;
+cross(5, 3907.5);                         // the same candle, higher: only the price moves
+out.higher = sent();
+ctx.__toParent.length = 0;
+cross(5, 3906.71, true);                  // with Shift: the price the crosshair shows
+out.snapped = sent();
+(docListeners.mouseout || []).forEach(fn => fn({relatedTarget: null}));
+(docListeners.message || []).forEach(fn =>
+  fn({source: ctx.window.parent, data: {t: 'crosshair', time: T(7), price: 3901.5}}));
+out.placed = chart()._crossAt;
+out.magnetAfterRelay = magnet();
+out.library = horz();
+""",
+        extra_globals=_EMBED_SYNC,
+    )
+    assert result["topLevelError"] is None
+    assert result["elsewhere"] == []
+    assert result["sent"] == [[_T5, 3906.71]]
+    assert result["afterFeed"] == 0
+    assert result["higher"] == [[_T5, 3907.5]]
+    assert result["snapped"] == [[_T5, 3906.86]]
+    assert result["placed"] == [3901.5, _T7]
+    assert result["magnetAfterRelay"] == []
+    assert result["library"] == {"visible": True, "labelVisible": True}
+
+
+def test_the_page_relays_a_pointer_moving_inside_one_candle():
+    result = _run(
+        PAGE_HTML,
+        _SETTLE + """
+win('v2')._posted.length = 0;
+fromFrame('v1', {t: 'crosshair', time: 1700000000, price: 42});
+fromFrame('v1', {t: 'crosshair', time: 1700000000, price: 43.5});   // higher, same candle
+fromFrame('v1', {t: 'crosshair', time: 1700000000, price: 43.5});   // a repeat
+out.v2 = win('v2')._posted.filter(m => m.t === 'crosshair').map(m => m.price);
+""",
+        extra_globals=_LAYOUT,
+    )
+    assert result["topLevelError"] is None
+    assert result["v2"] == [42, 43.5]
+
+
+_LABEL_DRAWINGS = """
+const hline = {type: 'hline', id: 'h1', price: 3908.25, color: '#ef5350', lineWidth: 1,
+               lineStyle: 0, label: '', locked: true, source: 'server'};
+const open = {type: 'live_position', id: 'lp', open_time: T(6), entry_price: 3905.86,
+              stop_loss: 3903.86, next_tp: 3909.86, direction: 'long', sl_color: '#f85149',
+              tp_color: '#3fb950', locked: true, source: 'server'};
+const box = (id, t1, t2, extra = {}) => Object.assign({type: 'position_box', id,
+  open_time: T(t1), close_time: t2 == null ? null : T(t2), entry_price: 3905, stop_loss: 3903,
+  visual_tp: 3909, profit_top: 3909, profit_bottom: 3905, loss_top: 3905, loss_bottom: 3903,
+  profit_color: '#3fb950', loss_color: '#f85149', direction: 'long', net_pnl: 40,
+  label: 'TP', locked: true, source: 'server'}, extra);
+"""
+
+
+def test_lines_and_open_trades_show_their_prices_and_a_closed_trade_only_when_pointed_at():
+    result = _pointer(_LABEL_DRAWINGS + """
+const closed = [];
+for (let i = 0; i < 150; i++) closed.push(box('t' + i, 1, 3));
+init({drawings: [hline, open, box('run', 2, null, {entry_price: 3904, stop_loss: 3902.5,
+                                                    visual_tp: 3907})].concat(closed)});
+out.atStart = axis();
+// the pointer on one of the 150 closed trades: its entry, stop and target
+ctx.__fireOn('panes', 'mousemove', {clientX: 20, clientY: yOf(3906)});
+out.pointed = axis().filter(([p, c]) => [3905, 3903, 3909].includes(p));
+ctx.__fireOn('panes', 'mouseleave', {});              // off the chart, from the box
+out.leftChart = axis().length;
+ctx.__fireOn('panes', 'mousemove', {clientX: 20, clientY: yOf(3906)});
+ctx.__fireOn('panes', 'mousemove', {clientX: 90, clientY: yOf(3901)});
+out.away = axis().length;
+press(20, yOf(3906));                                 // selected stays
+ctx.__fireOn('panes', 'mousemove', {clientX: 90, clientY: yOf(3901)});
+out.selected = axis().length;
+ctx.__fireOn('panes', 'mousedown', {button: 0, clientX: 90, clientY: yOf(3901)});
+out.unselected = axis().length;
+ev('handleMsg')({type: 'update_drawing', drawing: {id: 'lp', stop_loss: 3905.86,
+                                                    sl_color: '#e3b341'}});
+out.moved = axis().filter(([p, c]) => c === '#e3b341');
+ev('handleMsg')({type: 'remove_drawing', id: 'h1'});
+out.removed = axis().filter(([p]) => p === 3908.25);
+""")
+    assert result["topLevelError"] is None
+    assert result["atStart"] == [
+        [3908.25, "#ef5350"],  # the line, its colour
+        [3905.86, "#8b949e"],
+        [3903.86, "#f85149"],
+        [3909.86, "#3fb950"],  # the open trade
+        [3904.0, "#8b949e"],
+        [3902.5, "#f85149"],
+        [3907.0, "#3fb950"],  # still running
+    ]
+    assert result["pointed"] == [[3905.0, "#8b949e"], [3903.0, "#f85149"], [3909.0, "#3fb950"]]
+    assert result["leftChart"] == 7
+    assert result["away"] == 7 and result["selected"] == 10 and result["unselected"] == 7
+    assert result["moved"] == [[3905.86, "#e3b341"]]
+    assert result["removed"] == []
+
+
+def test_a_drawing_the_replay_withholds_has_no_price_on_the_axis():
+    result = _pointer(_LABEL_DRAWINGS + """
+init({drawings: [hline, open]});
+out.before = axis().length;
+ev('replay.active = true; replay.cursor = ' + T(4) + '; replayRender(true)');
+out.inReplay = axis();
+ev('replayExit()');
+out.after = axis().length;
+""")
+    assert result["topLevelError"] is None
+    assert result["before"] == 4
+    assert result["inReplay"] == [[3908.25, "#ef5350"]]  # the open trade starts at 06:00
+    assert result["after"] == 4
+
+
+def test_a_picture_shows_the_lines_and_open_trades_prices():
+    result = _pointer(
+        _LABEL_DRAWINGS + """
+init({drawings: [hline, open, box('t', 1, 3)]});
+out.axis = axis();
+""",
+        extra_globals="ctx.location.search = '?snapshot=1&from=1793700000&to=1793700540';\n",
+    )
+    assert result["topLevelError"] is None
+    assert result["axis"] == [
+        [3908.25, "#ef5350"],
+        [3905.86, "#8b949e"],
+        [3903.86, "#f85149"],
+        [3909.86, "#3fb950"],
+    ]
+
+
+def test_the_digits_worked_out_from_the_closes_reach_the_axis_the_legend_and_the_fib():
+    import pandas as pd
+
+    from AlgoTradeKit.visual import Chart
+
+    inits = {}
+    for name, closes in (
+        ("EURUSD", [1.08347, 1.0835, 1.08341]),
+        ("XAUUSD", [3905.86, 3906.8, 3904.57]),
+        ("US30", [50945.5, 50946.0, 50944.5]),
+    ):
+        chart = Chart(title=name)
+        chart.set_data(
+            pd.DataFrame(
+                {
+                    "timestamp": [1_793_700_000_000 + i * 60_000 for i in range(3)],
+                    "open": closes,
+                    "high": closes,
+                    "low": closes,
+                    "close": closes,
+                    "volume": [1.0] * 3,
+                }
+            )
+        )
+        chart.add_fib(1_793_700_000, closes[0], 1_793_700_120, closes[-1], levels=[0, 1])
+        inits[name] = chart._build_init_payload()
+    result = _run(
+        CHART_HTML,
+        "const inits = " + json.dumps(inits) + ";\n" + """
+out.seen = {};
+for (const [name, init] of Object.entries(inits)) {
+  ev('handleMsg')(init);
+  const c = mainChartStub();
+  c._state.barTimes = init.bars.map(b => b.time);
+  ev('mainSeries').priceToCoordinate = () => 100;
+  ctx.__penCalls.length = 0;
+  ev('redrawAll')();
+  const fmt = c._candles.made.priceFormat || {};
+  out.seen[name] = {
+    precision: fmt.precision, minMove: fmt.minMove,
+    close: document.getElementById('oi-c').innerHTML.replace(/<[^>]+>/g, ''),
+    fib: ctx.__penCalls.filter(p => p[0] === 'fillText' && / {2}/.test(p[1])).map(p => p[1]),
+  };
+}
+""",
+        extra_globals=_POINTER_HARNESS,
+    )
+    assert result["topLevelError"] is None
+    assert result["seen"] == {
+        "EURUSD": {
+            "precision": 5,
+            "minMove": 0.00001,
+            "close": "C 1.08341",
+            "fib": ["0.0%  1.08347", "100.0%  1.08341"],
+        },
+        "XAUUSD": {
+            "precision": 2,
+            "minMove": 0.01,
+            "close": "C 3,904.57",
+            "fib": ["0.0%  3905.86", "100.0%  3904.57"],
+        },
+        "US30": {
+            "precision": 1,
+            "minMove": 0.1,
+            "close": "C 50,944.5",
+            "fib": ["0.0%  50945.5", "100.0%  50944.5"],
+        },
+    }
+
+
+def test_a_chart_without_digits_keeps_the_librarys_format():
+    result = _pointer("""
+init({pricePrecision: null});
+out.format = chart()._candles.made.priceFormat === undefined;
+out.close = legend('oi-c');
+""")
+    assert result["topLevelError"] is None
+    assert result["format"] is True
+    assert result["close"] == "C 3,900.80"
