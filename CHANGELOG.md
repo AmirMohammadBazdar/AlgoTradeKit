@@ -7,6 +7,50 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ---
 
+## [1.3.1] — 2026-12-03
+
+The chart's prices and the pointer. Each chart shows its symbol's own decimals,
+the price axis shows the price under the pointer, Shift snaps to a candle's
+prices, and lines and trades show their prices on the axis. Nothing changes for
+code that asks for none.
+
+### Added
+
+- **`Chart(price_precision=)`** and `Chart.from_csv(…, price_precision=)` — the
+  decimals of the page's prices: the price axis and its grid, the crosshair's
+  label, the legend, the Fib levels and the prices on the axis. Without it each
+  chart works them out from its candles' closes — EURUSD 1.08347 gives 5,
+  XAUUSD 3905.86 gives 2, US30 50945.5 gives 1 — at most 8, again at every
+  `set_data` and timeframe switch; `chart.price_precision` reads the number.
+- **The magnet** — while Shift is held, or 🧲 in the toolbar is on, the
+  crosshair snaps to the nearest of the hovered candle's open, high, low and
+  close, and so does each point a drawing is placed or dragged at: a trend
+  line's ends, a box's corners and edges, a Fib's corners, a position box, a
+  horizontal line's price. 🧲 is kept by the browser and switches every chart of
+  a page.
+- **Prices on the axis** — a horizontal line's price, in its colour, and an open
+  trade's entry, stop and target, always; a closed trade's three while the
+  pointer is on its box or it is selected. Pictures show the ones a screen
+  shows when nothing is pointed at.
+
+### Changed
+
+- **The crosshair follows the pointer**: its line and its label sit at the price
+  under it, where they sat on the candle's close. The legend shows the candle
+  under the pointer, with its volume, and the newest candle when the pointer is
+  on none. On a page of charts, the others' crosshairs take that price.
+- Runnable example 03 shows the pointer's price, Shift and 🧲.
+
+### Fixed
+
+- **Two decimals for every symbol**: EURUSD read «1.08» on every price and had
+  no horizontal grid line.
+- **On a live chart the price label left the pointer** for the newest candle's
+  close at every candle the feed sent — about once a second from MetaTrader.
+  Nothing a feed sends moves it now.
+
+---
+
 ## [1.3.0] — 2026-11-12
 
 Edits on the chart. A chart page takes the viewer's changes — a zone moved,

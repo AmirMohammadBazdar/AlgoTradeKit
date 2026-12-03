@@ -29,6 +29,10 @@ python examples/09_other_backends.py           # Discord, e-mail, a webhook (the
 python examples/10_chart_edits.py              # edits on the chart reach a paper strategy
 ```
 
+> **v1.3.1** — prices in each symbol's own decimals, the pointer's price on the
+> axis, a Shift magnet (🧲), and the prices of lines and trades on the axis. See
+> [Prices and the Pointer](#prices-and-the-pointer-v131).
+
 > ### ✏️ New in v1.3.0 — the chart talks back
 >
 > Move, resize or delete a strategy's zone on its live chart, and the strategy
@@ -1154,6 +1158,28 @@ sorted by the offset), and their browser keeps the choice.
   at the click. A copy is the viewer's own.
 * **The replay** keeps the viewer's drawings, and a trade still open at the
   cursor shows the RR it was planned with.
+
+### Prices and the Pointer *(v1.3.1)*
+
+```python
+chart = Chart(title="EURUSD")                   # its decimals come from its candles: 5
+chart = Chart(title="US30", price_precision=1)  # or say them
+chart.price_precision                           # 1
+```
+
+* **Each symbol's own decimals** on the price axis — whose grid has lines again
+  on EURUSD — on the crosshair's label, in the legend and on the Fib levels.
+* **The pointer's price** is on the price axis, and stays with the pointer while
+  new candles arrive. The legend reads the candle under the pointer (O H L C V),
+  and the newest one when the pointer is on none. The other charts of a page
+  take that price.
+* **The magnet**: hold **Shift** and the crosshair snaps to the nearest of the
+  candle's open, high, low and close; a drawing's points placed or dragged with
+  Shift land on them too. **🧲** in the toolbar keeps it on without Shift — on a
+  phone, say — on every chart of the page, and the browser remembers it.
+* **Prices on the axis**: a horizontal line's price, in its colour, and an open
+  trade's entry (grey), stop and target, always; a closed trade's three while
+  the pointer is on its box or it is selected.
 
 ### Position Boxes (v0.7.0)
 
