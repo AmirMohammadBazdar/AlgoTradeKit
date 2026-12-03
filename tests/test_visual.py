@@ -1828,3 +1828,135 @@ class TestEditKey:
             assert c.url == f"http://127.0.0.1:{c._server.port}"      # unchanged
         finally:
             c.stop()
+
+
+
+# ===========================================================================
+# The chart's prices (v1.3.1) — its digits, worked out or given
+# ===========================================================================
+
+
+def _closes_frame(closes, start_s: int = ANCHOR_S, step_s: int = 60) -> pd.DataFrame:
+    """1m candles whose closes are *closes*: open, high and low at the close."""
+    n = len(closes)
+    return pd.DataFrame(
+        {
+            "timestamp": [(start_s + i * step_s) * 1000 for i in range(n)],
+            "open": list(closes),
+            "high": list(closes),
+            "low": list(closes),
+            "close": list(closes),
+            "volume": [1.0] * n,
+        }
+    )
+
+
+class TestPricePrecision:
+
+    @pytest.mark.parametrize(
+        "closes, digits",
+        [
+            ([1.08347, 1.0835, 1.083, 1.08341], 5),  # EURUSD at the bridge's broker
+            ([3905.86, 3906.8, 3904.0, 3904.57], 2),  # XAUUSD
+            ([50945.5, 50945.0, 50946.0], 1),  # US30
+            ([0.1 + 0.2, 0.30000000000000004], 1),  # float noise is not a digit
+            ([1.0834700000000001, 1.08347], 5),
+            ([0.123456789123, 1.0], 8),  # at most 8
+            ([100.0, 101.0], 0),
+        ],
+    )
+    def test_worked_out_from_the_closes(self, closes, digits):
+        c = Chart()
+        c.set_data(_closes_frame(closes))
+        assert c.price_precision == digits
+        assert c._build_init_payload()["pricePrecision"] == digits
+
+    def test_the_newest_thousand_closes_count(self):
+        # 500 old closes with five decimals, then 1,000 with two: the newest win
+        c = Chart()
+        c.set_data(_closes_frame([1.08347] * 500 + [3905.86] * 1000))
+        assert c.price_precision == 2
+        c.set_data(_closes_frame([3905.86] * 999 + [1.08347]))
+        assert c.price_precision == 5
+
+    def test_only_the_candles_shown_count(self):
+        c = Chart()
+        c.set_data(_closes_frame([1.08347] * 10 + [3905.86] * 3), candle_range={"last_n": 3})
+        assert c.price_precision == 2
+
+    def test_heikin_ashi_keeps_the_candles_own_digits(self):
+        # XAUUSD's 14:00 candle of 3 November: a Heikin-Ashi close is 3905.3225
+        df = pd.DataFrame(
+            {
+                "timestamp": [ANCHOR_MS, ANCHOR_MS + 60_000],
+                "open": [3905.86, 3904.57],
+                "high": [3906.86, 3905.12],
+                "low": [3904.00, 3903.99],
+                "close": [3904.57, 3905.01],
+                "volume": [175.0, 120.0],
+            }
+        )
+        c = Chart(chart_type="heikinashi")
+        c.set_data(df)
+        assert c._bars[0]["close"] == pytest.approx(3905.3225)
+        assert c.price_precision == 2
+
+    def test_a_given_number_wins(self):
+        c = Chart(price_precision=3)
+        c.set_data(_closes_frame([1.08347, 1.08351]))
+        assert c.price_precision == 3
+        assert c._build_init_payload()["pricePrecision"] == 3
+        assert Chart(price_precision=np.int64(4)).price_precision == 4
+
+    def test_no_candles_no_digits(self):
+        c = Chart()
+        assert c.price_precision is None
+        assert c._build_init_payload()["pricePrecision"] is None
+
+    def test_from_csv_works_it_out_or_takes_it(self, tmp_path):
+        path = str(tmp_path / "eurusd.csv")
+        _closes_frame([1.08347, 1.0835, 1.08341]).to_csv(path, index=False)
+        assert Chart.from_csv(path).price_precision == 5
+        assert Chart.from_csv(path, price_precision=2).price_precision == 2
+
+    @pytest.mark.parametrize("bad", [2.5, True, "5", 9, -1, 5.0])
+    def test_refused_when_not_a_whole_number_from_0_to_8(self, bad):
+        with pytest.raises(ValueError) as err:
+            Chart(price_precision=bad)
+        assert str(err.value) == (
+            f"price_precision must be a whole number from 0 to 8, got {bad!r}"
+        )
+        if bad == 2.5:
+            assert str(err.value) == "price_precision must be a whole number from 0 to 8, got 2.5"
+
+    def test_each_timeframe_and_set_data_work_it_out_again(self):
+        c = _shown_chart(n=3)
+        c.set_data(_closes_frame([1.08347 + i * 1e-5 for i in range(60)]))
+        assert c._server._last_init["pricePrecision"] == 5
+        c.set_timeframe("5m")
+        (init,) = [m for m in _sent(c) if m["type"] == "init"][-1:]
+        assert (init["displayTimeframe"], init["pricePrecision"]) == ("5m", 5)
+        c.set_data(_closes_frame([3905.86 + i for i in range(60)]))
+        assert _sent(c)[-1]["pricePrecision"] == 2
+
+    def test_each_chart_of_a_page_has_its_own(self):
+        from websockets.sync.client import connect
+
+        from AlgoTradeKit.visual import ChartPage
+
+        eurusd, xauusd = Chart(title="EURUSD"), Chart(title="XAUUSD")
+        eurusd.set_data(_closes_frame([1.08347, 1.0835, 1.08341]))
+        xauusd.set_data(_closes_frame([3905.86, 3906.8, 3904.57]))
+        page = ChartPage(title="desk")
+        page.add(eurusd)
+        page.add(xauusd, row=0)
+        page.show(block=False, open_browser=False)
+        try:
+            got = {}
+            for view in ("v1", "v2"):
+                with connect(f"ws://127.0.0.1:{page._server.port}/ws?view={view}") as ws:
+                    init = json.loads(ws.recv(timeout=5))
+                    got[init["title"]] = init["pricePrecision"]
+            assert got == {"EURUSD": 5, "XAUUSD": 2}
+        finally:
+            page.stop()
