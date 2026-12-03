@@ -415,6 +415,9 @@ body.no-edit .il-btn.il-edit{opacity:.35;cursor:not-allowed}
       <line x1="1" y1="6" x2="13" y2="6" stroke="#fff" stroke-width="0.8" stroke-dasharray="2,2"/>
     </svg>
   </button>
+  <!-- v1.3.1: the magnet, kept on without Shift (a phone has none) -->
+  <button class="tb" id="magnet-btn" onclick="toggleMagnet()"
+          title="Magnet — snap to the candle's open, high, low or close (or hold Shift)">🧲</button>
   <div class="tsep"></div>
   <button class="tb" onclick="clearDrawings()">
     <svg width="12" height="12" viewBox="0 0 12 12"><path d="M1 1l10 10M11 1L1 11" stroke="currentColor" stroke-width="1.5"/></svg>
@@ -815,6 +818,19 @@ let candleCountLimit=null;
 // shows what the server offers, asks for one, and redraws on the new init.
 let sourceTimeframe=null, displayTimeframe=null, timeframeList=[], tfPending=null;
 
+// The decimals of this chart's prices (v1.3.1): the program's (Chart.price_precision,
+// worked out from the symbol's closes), from the init; lightweight-charts' own 2 until
+// it says. The candle series' format makes the axis, its grid's step and every label on
+// the axis; the legend, the Fib levels and the drawings' prices take the same.
+let pricePrecision = null;
+function validPrecision(v){ return Number.isInteger(v) && v >= 0 && v <= 8 ? v : null; }
+function priceDigits(){ return pricePrecision == null ? 2 : pricePrecision; }
+function priceFormatOptions(){
+  if(pricePrecision == null) return {};
+  return {priceFormat: {type: 'price', precision: pricePrecision,
+                        minMove: 1 / Math.pow(10, pricePrecision)}};
+}
+
 // ChartPage embedding (v1.1.0). viewId names this chart inside the page and
 // selects our slice of the WebSocket traffic; `embedded` says whether there is
 // a shell to talk to.
@@ -890,14 +906,16 @@ function setCanvasInteractive(on){
 // ═══════════════════════════════════════════════════════════════
 //  THEME
 // ═══════════════════════════════════════════════════════════════
+// v1.3.1: the crosshair follows the pointer (mode 0, Normal): its line and its label
+// sit at the price under it. The magnet (Shift, 🧲) snaps it: THE POINTER AND THE MAGNET.
 const DARK={layout:{background:{color:'#0d1117'},textColor:'#8b949e'},
   grid:{vertLines:{color:'#1c2333'},horzLines:{color:'#1c2333'}},
-  crosshair:{mode:1,vertLine:{color:'#58a6ff44'},horzLine:{color:'#58a6ff44'}},
+  crosshair:{mode:0,vertLine:{color:'#58a6ff44'},horzLine:{color:'#58a6ff44'}},
   rightPriceScale:{borderColor:'#30363d'},
   timeScale:{borderColor:'#30363d',timeVisible:true,secondsVisible:false,rightOffset:8}};
 const LIGHT={layout:{background:{color:'#ffffff'},textColor:'#57606a'},
   grid:{vertLines:{color:'#eaeef2'},horzLines:{color:'#eaeef2'}},
-  crosshair:{mode:1},rightPriceScale:{borderColor:'#d0d7de'},
+  crosshair:{mode:0},rightPriceScale:{borderColor:'#d0d7de'},
   timeScale:{borderColor:'#d0d7de',timeVisible:true,secondsVisible:false,rightOffset:8}};
 // The theme's options with this chart's colours in them, so every pane made
 // or restyled takes the background and the grid from the colours below.
@@ -1067,6 +1085,8 @@ function onStyleRelayed(){
   loadZones();                           // v1.3.0: and so do the time zones
   applyZones();
   loadFibLevels();
+  loadMagnet();                          // v1.3.1: and the magnet's switch
+  refreshMagnet();
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1122,11 +1142,14 @@ function createPane(id,flex=3,label=''){
 
   chart.subscribeCrosshairMove(param=>{
     if(id==='main'){
+      noteShift(param && param.sourceEvent);   // v1.3.1: Shift, in a frame without the keys too
       _lastCrossTime = param && param.time ? param.time : null;
+      _lastCross = param && param.point
+        ? {x: param.point.x, y: param.point.y, time: param.time ?? null} : null;
       updateOHLCV(param);
       _updateLastVals(param.seriesData);
       updateIndLegendValues(param);
-      updateCursorAxisLabel(param);
+      updateMagnetLabel();                     // v1.3.1: the magnet's own label, or none
       postCrosshair(param);
     }
     syncCrosshair(id,param);
@@ -1187,15 +1210,14 @@ function postToPage(msg){
 
 function postCrosshair(param){
   if(!embedded) return;
+  // v1.3.1: lightweight-charts moves its crosshair again whenever a candle is drawn;
+  // a candle from the feed moves no other chart's
+  if(_feedUpdate) return;
   if(!param || !param.time){ postToPage({t:'crosshair-clear'}); return; }
   if(SAME_TIME(param.time, appliedCrosshair)) return;   // our own echo
   appliedCrosshair = null;
-  let price = null;
-  if(param.seriesData && mainSeries){
-    const bar = param.seriesData.get(mainSeries);
-    if(bar) price = bar.close != null ? bar.close : bar.value;
-  }
-  postToPage({t:'crosshair', time:param.time, price:price});
+  // v1.3.1: the price under the pointer — the magnet's, when it snaps — not the close
+  postToPage({t:'crosshair', time:param.time, price:crosshairPrice()});
 }
 
 function applyPageRange(from, to){
@@ -1213,6 +1235,9 @@ function applyPageRange(from, to){
 function applyPageCrosshair(time, price){
   if(!mainChart || !mainSeries) return;
   appliedCrosshair = time;
+  // v1.3.1: another chart's pointer: lightweight-charts' own line and label show its price
+  _lastCross = null;
+  updateMagnetLabel();
   try{ mainChart.setCrosshairPosition(price == null ? 0 : price, time, mainSeries); }
   catch{}
 }
@@ -1687,39 +1712,161 @@ function setupResize(rh){
   });
 }
 
-// ── Right-axis cursor label — always shows candle close ──────
-let _cursorPriceLine = null;
+// ═══════════════════════════════════════════════════════════════
+//  THE POINTER AND THE MAGNET (v1.3.1)
+//  The crosshair follows the pointer: lightweight-charts' own line and label
+//  sit at the price under it, in the chart's digits, and a candle from the feed
+//  moves neither. While Shift is held, or 🧲 is on, the price snaps to the
+//  nearest of the hovered candle's open, high, low and close: the crosshair's,
+//  and every point a drawing is given. lightweight-charts 4.1.3 snaps to the
+//  close only, so then the page hides the library's horizontal line and label
+//  and shows a price line of its own at the snapped price.
+// ═══════════════════════════════════════════════════════════════
+const MAGNET_KEY = 'atk.chart.magnet.v1';
+let magnetLocked = false;         // 🧲: on without Shift (a phone has none)
+let shiftHeld = false;
+let _lastCross = null;            // the pointer on the price pane: {x, y, time}
+let _lastDrag = null;             // the pointer while a drawing is dragged
+let _feedUpdate = false;          // a candle from the feed is being drawn
+let _magnetLine = null, _magnetPrice = null, _horzHidden = false;
 
-function updateCursorAxisLabel(param){
-  // Remove previous cursor price line
-  if(_cursorPriceLine){
-    try{ mainSeries.removePriceLine(_cursorPriceLine); }catch{}
-    _cursorPriceLine = null;
+// In a page of charts only the chart the pointer is over snaps
+function magnetActive(){
+  if(snapshot || (embedded && !hasPointer)) return false;
+  return magnetLocked || shiftHeld;
+}
+
+// The candle the magnet reads: the one that holds time *t* (the crosshair's), else
+// the one at *x*; past the last candle the last, before the first the first.
+function magnetBar(x, t){
+  const bars = scaleBars();
+  if(!bars.length) return null;
+  const isNum = v => typeof v === 'number' && Number.isFinite(v);
+  if(!isNum(t) && mainChart){
+    try{ const v = mainChart.timeScale().coordinateToTime(x); if(isNum(v)) t = v; }catch{}
   }
-
-  if(!mainSeries) return;
-
-  let closePrice = null;
-
-  if(param && param.time){
-    // Cursor is on a bar — use that bar's close
-    const barData = param.seriesData && param.seriesData.get(mainSeries);
-    if(barData) closePrice = barData.close ?? null;
-  } else {
-    // Cursor off-chart or after all candles — show last bar close
-    if(allBars.length > 0) closePrice = allBars[allBars.length-1].close ?? null;
+  if(!isNum(t)){                                  // off the candles
+    const xLast = timeToX(bars[bars.length - 1].time);
+    return isNum(xLast) && x < xLast ? bars[0] : bars[bars.length - 1];
   }
+  if(t < bars[0].time) return bars[0];
+  let lo = 0, hi = bars.length - 1;               // the last one opening at or before t
+  while(lo < hi){
+    const mid = (lo + hi + 1) >> 1;
+    if(bars[mid].time <= t) lo = mid; else hi = mid - 1;
+  }
+  return bars[lo];
+}
 
-  if(closePrice == null || isNaN(closePrice)) return;
-
-  _cursorPriceLine = mainSeries.createPriceLine({
-    price:            closePrice,
-    color:            theme==='dark' ? '#58a6ff' : '#0550ae',
-    lineWidth:        1,
-    lineStyle:        LightweightCharts.LineStyle.Dashed,
-    axisLabelVisible: true,
-    title:            '',
+// The nearest of a candle's open, high, low and close to *price*
+function nearestOHLC(bar, price){
+  let best = bar.open;
+  [bar.high, bar.low, bar.close].forEach(p => {
+    if(Math.abs(p - price) < Math.abs(best - price)) best = p;
   });
+  return best;
+}
+
+// What the magnet makes of the pointer at (cx, cy) on the overlay: the candle's
+// time, the nearest of its prices and where they are on screen; null while the
+// magnet is off or the chart cannot say.
+function magnetPoint(cx, cy){
+  if(!magnetActive() || !mainSeries) return null;
+  const band = mainPaneBand();
+  if(!band) return null;
+  let price = null;
+  try{ price = mainSeries.coordinateToPrice(cy - band.top); }catch{}
+  if(typeof price !== 'number' || !Number.isFinite(price)) return null;
+  const bar = magnetBar(cx, null);
+  if(!bar) return null;
+  const snapped = nearestOHLC(bar, price);
+  const xy = toXY(bar.time, snapped);
+  return {time: bar.time, price: snapped, x: xy ? xy.x : cx, y: xy ? xy.y : cy};
+}
+
+// The crosshair's price: the pointer's, or the magnet's snap of it
+function crosshairPrice(){
+  if(!_lastCross || !mainSeries) return null;
+  let p = null;
+  try{ p = mainSeries.coordinateToPrice(_lastCross.y); }catch{}
+  if(typeof p !== 'number' || !Number.isFinite(p)) return null;
+  if(!magnetActive()) return p;
+  const bar = magnetBar(_lastCross.x, _lastCross.time);
+  return bar ? nearestOHLC(bar, p) : p;
+}
+
+// While the magnet snaps the crosshair: the library's horizontal line and label
+// hidden, a price line of the page's own at the snapped price. Otherwise none.
+function updateMagnetLabel(){
+  if(!mainChart || !mainSeries) return;
+  const price = _lastCross && magnetActive() ? crosshairPrice() : null;
+  const hide = price != null;
+  if(hide !== _horzHidden){
+    _horzHidden = hide;
+    try{ mainChart.applyOptions({crosshair:{horzLine:{visible:!hide, labelVisible:!hide}}}); }
+    catch{}
+  }
+  if(!hide){
+    if(_magnetLine){ try{ mainSeries.removePriceLine(_magnetLine); }catch{} }
+    _magnetLine = null; _magnetPrice = null;
+    return;
+  }
+  if(_magnetLine && price === _magnetPrice) return;
+  _magnetPrice = price;
+  // As the crosshair's own: its colour, large dashes, its dark label
+  const cross = (theme === 'dark' ? DARK : LIGHT).crosshair.horzLine || {};
+  const look = {price, color: cross.color || '#9598A1', lineWidth: 1, lineStyle: 3,
+                lineVisible: true, axisLabelVisible: true, title: '',
+                axisLabelColor: '#131722', axisLabelTextColor: '#ffffff'};
+  if(_magnetLine){
+    try{ _magnetLine.applyOptions(look); return; }catch{}
+  }
+  try{ _magnetLine = mainSeries.createPriceLine(look); }catch{ _magnetLine = null; }
+}
+
+// Shift, from the keyboard or read off a pointer's event: a chart of a page does
+// not get the keys while another frame has the focus
+function setShift(on){
+  if(!!on === shiftHeld) return;
+  shiftHeld = !!on;
+  refreshMagnet();
+}
+function noteShift(e){ if(e && typeof e.shiftKey === 'boolean') setShift(e.shiftKey); }
+document.addEventListener('keydown', e => { if(e.key === 'Shift') setShift(true); });
+document.addEventListener('keyup',   e => { if(e.key === 'Shift') setShift(false); });
+window.addEventListener('blur', () => setShift(false));
+
+// The magnet on or off: the crosshair, the drawing being placed and the point being
+// dragged follow at once, without waiting for the pointer to move
+function refreshMagnet(){
+  updateMagnetLabel();
+  if(draftState) redrawGhost();
+  if(dragState && _lastDrag) onDragMove(_lastDrag.x, _lastDrag.y);
+}
+
+// 🧲 keeps the magnet on, for every chart of this browser; the page's other charts
+// read it again with the colours
+function renderMagnetButton(){
+  const b = document.getElementById('magnet-btn');
+  if(b) b.classList.toggle('on', magnetLocked);
+}
+function loadMagnet(){
+  if(snapshot) return;
+  try{ magnetLocked = window.localStorage.getItem(MAGNET_KEY) === '1'; }catch{}
+  renderMagnetButton();
+}
+function toggleMagnet(){
+  magnetLocked = !magnetLocked;
+  if(!snapshot){ try{ window.localStorage.setItem(MAGNET_KEY, magnetLocked ? '1' : '0'); }catch{} }
+  renderMagnetButton();
+  refreshMagnet();
+  postToPage({t:'style'});
+}
+
+// Where the drawing being placed reaches: the pointer, or the magnet's point
+function ghostPoint(){
+  const m = magnetPoint(mousePos.x, mousePos.y);
+  return m ? {x: m.x, y: m.y} : mousePos;
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1729,20 +1876,13 @@ function initMain(){
   if(panes.main) return;
   createPane('main',3,'');
   mainChart=panes.main.chart;
-  // Disable built-in crosshair price label — we draw our own from candle close
-  mainChart.applyOptions({
-    crosshair:{
-      ...tOpts().crosshair,
-      horzLine:{
-        ...( (tOpts().crosshair||{}).horzLine || {} ),
-        labelVisible: false,   // hide the raw-price crosshair label
-      }
-    }
-  });
-  mainSeries=mainChart.addCandlestickSeries(candleColours());
+  // v1.3.1: the crosshair's own label shows the price under the pointer, in the
+  // chart's digits; the candle series carries them (its priceFormat)
+  mainSeries=mainChart.addCandlestickSeries({...candleColours(), ...priceFormatOptions()});
   // Apply initial axis label settings
   mainSeries.applyOptions({ lastValueVisible: showLastClose });
   panes.main.seriesList=[mainSeries];
+  resetPriceLines();                       // v1.3.1: a new series has none of the old lines
   if(volumeInMain){
     volumeSeries=mainChart.addHistogramSeries({priceScaleId:'vol',priceFormat:{type:'volume'}});
     mainChart.priceScale('vol').applyOptions({scaleMargins:{top:0.82,bottom:0}});
@@ -1761,29 +1901,35 @@ function setData(bars){
   mainSeries.setData(bars);
   if(volumeSeries) volumeSeries.setData(bars.map(volPoint));
   document.getElementById('barcnt').textContent=bars.length+' bars';
-  // Show last-close label on right axis immediately (cursor not yet on chart)
-  updateCursorAxisLabel(null);
+  legendToNewest();                        // v1.3.1: the legend, until the pointer comes
 }
 
 function streamBar(bar){
   if(!mainSeries) return;
-  // While replaying, a live candle must not be drawn: it belongs to a time
-  // ahead of the cursor. It is still recorded, so leaving replay shows every
-  // candle that arrived meanwhile. The rolling window waits too, because
-  // trimming allBars underneath the cursor would invalidate what is on screen.
-  if(!replay.active){
-    mainSeries.update(bar);
-    if(volumeSeries) volumeSeries.update(volPoint(bar));
-  }
-  if(allBars.length&&allBars[allBars.length-1].time===bar.time) allBars[allBars.length-1]=bar;
-  else allBars.push(bar);
-  if(!replay.active) enforceCandleLimit();   // rolling window (v1.0.0)
+  // v1.3.1: what lightweight-charts' crosshair does while this candle is drawn is
+  // the feed's doing, not the pointer's: none of it reaches the page's other charts.
+  // The candle is recorded first, so that the crosshair moved meanwhile reads it.
+  _feedUpdate = true;
+  try{
+    if(allBars.length&&allBars[allBars.length-1].time===bar.time) allBars[allBars.length-1]=bar;
+    else allBars.push(bar);
+    // While replaying, a live candle must not be drawn: it belongs to a time
+    // ahead of the cursor. It is still recorded, so leaving replay shows every
+    // candle that arrived meanwhile. The rolling window waits too, because
+    // trimming allBars underneath the cursor would invalidate what is on screen.
+    if(!replay.active){
+      mainSeries.update(bar);
+      if(volumeSeries) volumeSeries.update(volPoint(bar));
+    }
+    if(!replay.active) enforceCandleLimit();   // rolling window (v1.0.0)
+  }finally{ _feedUpdate = false; }
   document.getElementById('barcnt').textContent=allBars.length+' bars';
   // v1.3.0: this PC's clock, in the zone the chart shows its times in
   const nowShown=wallParts(zones.display, Date.now());
   document.getElementById('lupd').textContent=`⟳ ${nowShown.hour}:${nowShown.minute}:${nowShown.second}`;
-  // Keep last-close axis label current
-  if(!replay.active) updateCursorAxisLabel(null);
+  // v1.3.1: the legend follows this candle when it shows it, or the newest when the
+  // pointer is not on a candle; the crosshair and its label stay with the pointer
+  if(!replay.active && (legendNewest || legendTime === bar.time)) showLegend(bar);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -2014,7 +2160,10 @@ function removeCloudSeries(name){
 function streamIndicator(name,point){
   const m=indMeta[name];
   if(!m){ console.warn('streamIndicator: unknown',name); return; }
-  if(!m.hidden) m.series.update(point);
+  if(!m.hidden){
+    _feedUpdate = true;                    // v1.3.1: the feed's, as in streamBar
+    try{ m.series.update(point); }finally{ _feedUpdate = false; }
+  }
   // Cache last value for off-chart display
   if(point && point.value != null) m.lastVal = point.value;
 }
@@ -2504,8 +2653,10 @@ function toXY(time,price){
     return{x,y:(wR.top-pR.top)+y};
   }catch{return null;}
 }
-function fromXY(cx,cy){
+function fromXY(cx,cy,snap=true){
   if(!panes.main||!mainSeries) return null;
+  // v1.3.1: with the magnet a point takes the candle's time and the nearest of its prices
+  if(snap){ const m=magnetPoint(cx,cy); if(m) return {time:m.time, price:m.price}; }
   try{
     const wR=panes.main.paneWrap.getBoundingClientRect();
     const pR=document.getElementById('panes').getBoundingClientRect();
@@ -2578,6 +2729,80 @@ function getDrawingClipRect() {
 }
 
 // ═══════════════════════════════════════════════════════════════
+//  PRICES ON THE AXIS (v1.3.1)
+//  A horizontal line's price, and an open trade's entry, stop and next
+//  target, always; a closed trade's three while the pointer is on it or it
+//  is selected. Each is a price line of the candle series with its line
+//  hidden — the drawing stays on the canvas — so its label takes the chart's
+//  digits. Kept in step with what redrawAll draws: a drawing the replay
+//  withholds, or one deleted or trimmed away, has no label.
+// ═══════════════════════════════════════════════════════════════
+const ENTRY_GREY = '#8b949e';
+let axisLines = new Map();         // key → {line, price, color}
+
+// A new candle series has none of the old one's price lines, the magnet's either
+function resetPriceLines(){
+  axisLines = new Map();
+  _magnetLine = null; _magnetPrice = null; _horzHidden = false;
+}
+
+// The prices drawing *d* shows on the axis now: [{key, price, color}]
+function axisPricesOf(d){
+  const out = [];
+  const add = (part, price, color) => {
+    if(typeof price === 'number' && Number.isFinite(price))
+      out.push({key: d.id + ':' + part, price, color});
+  };
+  if(d.type === 'hline') add('price', d.price, d.color || '#ef5350');
+  else if(d.type === 'live_position'){
+    add('entry', d.entry_price, ENTRY_GREY);
+    add('stop', d.stop_loss, d.sl_color || '#f85149');
+    add('target', d.next_tp, d.tp_color || '#3fb950');
+  }
+  else if(d.type === 'position_box'){
+    // A trade with no end given is still running: an open trade, always on the axis
+    const own = drawings[d.id];
+    const running = !!own && own.close_time == null;
+    if(!running && d.id !== hoverId && d.id !== selectedId) return out;
+    const long = d.direction !== 'short';
+    const num = v => typeof v === 'number' && Number.isFinite(v);
+    add('entry', d.entry_price, ENTRY_GREY);
+    add('stop', num(d.stop_loss) ? d.stop_loss : (long ? d.loss_bottom : d.loss_top),
+        d.loss_color || '#f85149');
+    add('target', num(d.visual_tp) ? d.visual_tp : (long ? d.profit_top : d.profit_bottom),
+        d.profit_color || '#3fb950');
+  }
+  return out;
+}
+
+// The axis's labels, made to match the drawings *shown*: what changed is changed,
+// what went is taken away, and nothing is touched while nothing changes
+function syncAxisPrices(shown){
+  if(!mainSeries) return;
+  const want = new Map();
+  shown.forEach(d => { if(d && d.id != null) axisPricesOf(d).forEach(p => want.set(p.key, p)); });
+  axisLines.forEach((cur, key) => {
+    if(want.has(key)) return;
+    try{ mainSeries.removePriceLine(cur.line); }catch{}
+    axisLines.delete(key);
+  });
+  want.forEach((p, key) => {
+    const cur = axisLines.get(key);
+    if(cur){
+      if(cur.price === p.price && cur.color === p.color) return;
+      try{ cur.line.applyOptions({price: p.price, color: p.color}); }catch{}
+      cur.price = p.price; cur.color = p.color;
+      return;
+    }
+    try{
+      const line = mainSeries.createPriceLine({price: p.price, color: p.color, lineWidth: 1,
+        lineVisible: false, axisLabelVisible: true, title: ''});
+      axisLines.set(key, {line, price: p.price, color: p.color});
+    }catch{}
+  });
+}
+
+// ═══════════════════════════════════════════════════════════════
 //  RENDER ALL DRAWINGS
 // ═══════════════════════════════════════════════════════════════
 function redrawAll(){
@@ -2595,9 +2820,11 @@ function redrawAll(){
   }
 
   drawIchimokuCloud(dCtx,W,H);          // ← cloud fill BEHIND user drawings
-  replayVisibleDrawings().forEach(d=>renderOne(d,dCtx,W,H));
+  const shown=replayVisibleDrawings();
+  shown.forEach(d=>renderOne(d,dCtx,W,H));
 
   dCtx.restore();
+  syncAxisPrices(shown);                // v1.3.1: their prices on the axis
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -2796,7 +3023,7 @@ function renderOne(d,ctx,W,H){
       ctx.lineWidth=isEdge?1.5:0.8; ctx.setLineDash([5,3]);
       ctx.moveTo(xL,pt.y); ctx.lineTo(xR,pt.y); ctx.stroke(); ctx.setLineDash([]);
       ctx.fillStyle=d.color; ctx.textAlign='left';
-      ctx.fillText(`${(lvl*100).toFixed(1)}%  ${price.toFixed(2)}`,xR+4,pt.y+4);
+      ctx.fillText(`${(lvl*100).toFixed(1)}%  ${price.toFixed(priceDigits())}`,xR+4,pt.y+4);
     });
     if(d.label){
       const midPt=toXY(d.time1,d.price1+range*0.5);
@@ -3213,7 +3440,7 @@ function redrawGhost(){
 
   const p1=toXY(draftState.time1,draftState.price1);
   if(!p1){ gCtx.restore(); return; }
-  const p2=mousePos;
+  const p2=ghostPoint();                  // v1.3.1: the magnet's point, when it snaps
   gCtx.strokeStyle='#58a6ffaa'; gCtx.lineWidth=1; gCtx.setLineDash([5,4]);
   if(draftState.tool==='tline'||draftState.tool==='fib'){
     gCtx.beginPath(); gCtx.moveTo(p1.x,p1.y); gCtx.lineTo(p2.x,p2.y); gCtx.stroke();
@@ -3259,6 +3486,7 @@ function setTool(t){
 document.getElementById('panes').addEventListener('mousemove',e=>{
   const r=document.getElementById('panes').getBoundingClientRect();
   mousePos={x:e.clientX-r.left, y:e.clientY-r.top};
+  noteShift(e);                                     // v1.3.1
   if(draftState){ redrawGhost(); return; }
   if(activeTool==='cursor'){
     const hit=hitTest(mousePos.x,mousePos.y);        // unlocked only — for drag
@@ -3292,6 +3520,13 @@ document.getElementById('panes').addEventListener('mousemove',e=>{
   }
 });
 
+// v1.3.1: the pointer left the chart, so nothing is pointed at: a closed trade's prices
+// leave the axis with it
+document.getElementById('panes').addEventListener('mouseleave',()=>{
+  if(hoverId==null) return;
+  hoverId=null; redrawAll();
+});
+
 drawCv.addEventListener('mousedown',e=>{
   if(e.button!==0) return;
   const r=document.getElementById('panes').getBoundingClientRect();
@@ -3306,7 +3541,7 @@ drawCv.addEventListener('mousedown',e=>{
   e.stopPropagation();
   selectedId=hit.id; hoverId=hit.id;
   dragState={id:hit.id,handle:hit.handle,startX:cx,startY:cy,
-             startCoord:fromXY(cx,cy),orig:JSON.parse(JSON.stringify(drawings[hit.id])),
+             startCoord:fromXY(cx,cy,false),orig:JSON.parse(JSON.stringify(drawings[hit.id])),
              axes:handleAxes(drawings[hit.id],hit.handle)};
   redrawAll();
 });
@@ -3323,17 +3558,20 @@ document.getElementById('panes').addEventListener('mousedown',e=>{
 document.addEventListener('mousemove',e=>{
   if(!dragState) return;
   const r=document.getElementById('panes').getBoundingClientRect();
-  onDragMove(e.clientX-r.left, e.clientY-r.top);
+  _lastDrag={x:e.clientX-r.left, y:e.clientY-r.top};  // v1.3.1: Shift without a move
+  noteShift(e);
+  onDragMove(_lastDrag.x, _lastDrag.y);
 });
 
 document.addEventListener('mouseup',()=>{
   if(!dragState) return;
   notifyDrawingChanged(drawings[dragState.id]);
-  dragState=null;
+  dragState=null; _lastDrag=null;
 });
 
 document.getElementById('panes').addEventListener('click',e=>{
   if(activeTool==='cursor') return;
+  noteShift(e);                                     // v1.3.1
   const r=document.getElementById('panes').getBoundingClientRect();
   const cx=e.clientX-r.left, cy=e.clientY-r.top;
   const coord=fromXY(cx,cy); if(!coord) return;
@@ -3412,12 +3650,16 @@ document.getElementById('panes').addEventListener('click',e=>{
 //  DRAG MOVE / RESIZE
 // ═══════════════════════════════════════════════════════════════
 function onDragMove(cx,cy){
-  const coord=fromXY(cx,cy); if(!coord) return;
-  const{time,price}=coord;
   // v1.3.0: the geometry of a running drawing is the one drawn (its end five
   // candles out); what a handle does not move is put back as it was — running.
   const d=drawings[dragState.id], o0=dragState.orig, o=liveEnded(o0), h=dragState.handle;
+  if(!d) return;
   const isMove=(h==='body'||h==='interior');
+  // v1.3.1: a point the pointer places snaps to the magnet; a shape moved whole by its
+  // body keeps its shape and follows the pointer as it is
+  const shifts=isMove&&['trendline','fib','box','position_box'].includes(d.type);
+  const coord=fromXY(cx,cy,!shifts); if(!coord) return;
+  const{time,price}=coord;
 
   if(d.type==='hline'){
     d.price=price;
@@ -3442,25 +3684,31 @@ function onDragMove(cx,cy){
       const op1=toXYFromOrig(o.time1,o.price1);
       const op2=toXYFromOrig(o.time2,o.price2);
       if(!op1||!op2) return;
+      // v1.3.1: with the magnet an edge goes to the candle's time and price
+      const m=magnetPoint(cx,cy), px=m?m.x:cx, py=m?m.y:cy;
       const origLeft=Math.min(op1.x,op2.x), origRight=Math.max(op1.x,op2.x);
       const origTop=Math.min(op1.y,op2.y),  origBot=Math.max(op1.y,op2.y);
       let newLeft=origLeft, newRight=origRight, newTop=origTop, newBot=origBot;
-      if(h==='tl'||h==='lc'||h==='bl') newLeft =Math.min(cx,origRight-10);
-      if(h==='tr'||h==='rc'||h==='br') newRight=Math.max(cx,origLeft+10);
-      if(h==='tl'||h==='tc'||h==='tr') newTop  =Math.min(cy,origBot-10);
-      if(h==='bl'||h==='bc'||h==='br') newBot  =Math.max(cy,origTop+10);
+      if(h==='tl'||h==='lc'||h==='bl') newLeft =Math.min(px,origRight-10);
+      if(h==='tr'||h==='rc'||h==='br') newRight=Math.max(px,origLeft+10);
+      if(h==='tl'||h==='tc'||h==='tr') newTop  =Math.min(py,origBot-10);
+      if(h==='bl'||h==='bc'||h==='br') newBot  =Math.max(py,origTop+10);
       // Only the edges this handle moves are read back from the pointer; the others
       // keep their values exactly (v1.3.0). An edge past the last candle has a time
       // too (xToTime): before, a box reaching into the future could not be resized.
       const wR=panes.main.paneWrap.getBoundingClientRect();
       const pR=document.getElementById('panes').getBoundingClientRect();
       const offY=wR.top-pR.top;
-      const tL=(h==='tl'||h==='lc'||h==='bl') ? xToTime(newLeft)  : Math.min(o.time1,o.time2);
-      const tR=(h==='tr'||h==='rc'||h==='br') ? xToTime(newRight) : Math.max(o.time1,o.time2);
+      const tL=(h==='tl'||h==='lc'||h==='bl')
+        ? (m&&newLeft===px ? m.time : xToTime(newLeft))   : Math.min(o.time1,o.time2);
+      const tR=(h==='tr'||h==='rc'||h==='br')
+        ? (m&&newRight===px ? m.time : xToTime(newRight)) : Math.max(o.time1,o.time2);
       const priceTop=(h==='tl'||h==='tc'||h==='tr')
-        ? mainSeries.coordinateToPrice(newTop-offY) : Math.max(o.price1,o.price2);
+        ? (m&&newTop===py ? m.price : mainSeries.coordinateToPrice(newTop-offY))
+        : Math.max(o.price1,o.price2);
       const priceBot=(h==='bl'||h==='bc'||h==='br')
-        ? mainSeries.coordinateToPrice(newBot-offY) : Math.min(o.price1,o.price2);
+        ? (m&&newBot===py ? m.price : mainSeries.coordinateToPrice(newBot-offY))
+        : Math.min(o.price1,o.price2);
       if(tL==null||tR==null||priceTop==null||priceBot==null) return;
       const t1WasLeft=(o.time1<=o.time2);
       d.time1=t1WasLeft?tL:tR; d.time2=t1WasLeft?tR:tL;
@@ -4059,17 +4307,56 @@ function flashStatus(text, ms=6000){
 
 // ═══════════════════════════════════════════════════════════════
 //  OHLCV
+//  v1.3.1: the candle under the pointer, and the newest while the pointer is
+//  on none; in the chart's digits, with its volume, read from the page's own
+//  candles (lightweight-charts' crosshair data has no volume).
 // ═══════════════════════════════════════════════════════════════
+let legendTime = null;           // the opening of the candle the legend shows
+let legendNewest = true;         // the pointer is on no candle: the newest one
+
+function barAtTime(t){
+  const bars = scaleBars();
+  let lo = 0, hi = bars.length - 1;
+  while(lo <= hi){
+    const mid = (lo + hi) >> 1, at = bars[mid].time;
+    if(at === t) return bars[mid];
+    if(at < t) lo = mid + 1; else hi = mid - 1;
+  }
+  return null;
+}
+
 function updateOHLCV(param){
-  if(!param.seriesData||!mainSeries) return;
-  const b=param.seriesData.get(mainSeries); if(!b) return;
-  const up=b.close>=b.open, cl=up?'up':'dn';
-  const f=v=>v.toLocaleString(undefined,{minimumFractionDigits:2,maximumFractionDigits:2});
-  document.getElementById('oi-o').innerHTML=`<span style="color:var(--text2)">O</span> <span class="${cl}">${f(b.open)}</span>`;
-  document.getElementById('oi-h').innerHTML=`<span style="color:var(--text2)">H</span> <span class="up">${f(b.high)}</span>`;
-  document.getElementById('oi-l').innerHTML=`<span style="color:var(--text2)">L</span> <span class="dn">${f(b.low)}</span>`;
-  document.getElementById('oi-c').innerHTML=`<span style="color:var(--text2)">C</span> <span class="${cl}">${f(b.close)}</span>`;
-  if(b.volume!=null) document.getElementById('oi-v').innerHTML=`<span style="color:var(--text2)">V</span> <span>${fmtVol(b.volume)}</span>`;
+  if(!mainSeries) return;
+  let b = null;
+  if(param && param.time != null){
+    b = barAtTime(param.time);
+    if(!b && param.seriesData){
+      const s = param.seriesData.get(mainSeries);
+      if(s && s.close != null) b = s;
+    }
+  }
+  legendNewest = !b;
+  if(b) showLegend(b); else legendToNewest();
+}
+
+function legendToNewest(){
+  if(!legendNewest) return;
+  const bars = scaleBars();
+  showLegend(bars.length ? bars[bars.length - 1] : null);
+}
+
+function showLegend(b){
+  legendTime = b ? b.time : null;
+  const set = (id, html) => { const el = document.getElementById(id); if(el) el.innerHTML = html; };
+  if(!b){ ['oi-o','oi-h','oi-l','oi-c','oi-v'].forEach(id => set(id, '')); return; }
+  const up=b.close>=b.open, cl=up?'up':'dn', d=priceDigits();
+  const f=v=>Number(v).toLocaleString(undefined,{minimumFractionDigits:d,maximumFractionDigits:d});
+  set('oi-o', `<span style="color:var(--text2)">O</span> <span class="${cl}">${f(b.open)}</span>`);
+  set('oi-h', `<span style="color:var(--text2)">H</span> <span class="up">${f(b.high)}</span>`);
+  set('oi-l', `<span style="color:var(--text2)">L</span> <span class="dn">${f(b.low)}</span>`);
+  set('oi-c', `<span style="color:var(--text2)">C</span> <span class="${cl}">${f(b.close)}</span>`);
+  set('oi-v', b.volume != null
+    ? `<span style="color:var(--text2)">V</span> <span>${fmtVol(b.volume)}</span>` : '');
 }
 function fmtVol(v){
   if(v>=1e9) return(v/1e9).toFixed(2)+'B';
@@ -4209,6 +4496,7 @@ function replayExit(){
     ichimokuCloud.spanA = ichimokuCloud._fullA;
     ichimokuCloud.spanB = ichimokuCloud._fullB;
   }
+  legendToNewest();                         // v1.3.1
   updateReplayUI();
   redrawAll();
 }
@@ -4266,6 +4554,7 @@ function replayRender(force){
       if(volumeSeries) volumeSeries.update(volPoint(forming));
       if(replay.shown && replay.shown.length) replay.shown[replay.shown.length - 1] = forming;
     }
+    legendToNewest();                       // v1.3.1
     redrawAll();
     return;
   }
@@ -4300,6 +4589,7 @@ function replayRender(force){
     ichimokuCloud.spanA = fa.filter(p=>p.time <= cut);
     ichimokuCloud.spanB = fb.filter(p=>p.time <= cut);
   }
+  legendToNewest();                         // v1.3.1
   redrawAll();
 }
 
@@ -4711,11 +5001,6 @@ function wsConnect(){
 function handleMsg(msg){
   switch(msg.type){
     case 'init':{
-      if(_cursorPriceLine){
-        try{ mainSeries && mainSeries.removePriceLine(_cursorPriceLine); }catch{}
-        _cursorPriceLine=null;
-      }
-
       document.getElementById('panes').innerHTML='';
       document.getElementById('panes').appendChild(drawCv);
       document.getElementById('panes').appendChild(ghostCv);
@@ -4748,6 +5033,9 @@ function handleMsg(msg){
       setProgramButtons(msg.buttons);
       setDrawingActions(msg.drawingActions);              // v1.3.0
       programZones = {source: msg.sourceTimezone || null, display: msg.timezone || null};
+      pricePrecision = validPrecision(msg.pricePrecision);  // v1.3.1: the chart's digits
+      legendNewest = true;                                  // no pointer on the new panes yet
+      _lastCross = null;
 
       initMain(); resizeOverlays();
       setData(msg.bars||[]);
@@ -5089,6 +5377,7 @@ function applyAxisLabelSettings(){
 window.addEventListener('resize',()=>{ resizeOverlays(); redrawAll(); });
 loadSavedStyle(); chartStyle=styleFor(theme); loadCountdown();
 loadZones(); pickZones(); loadFibLevels();               // v1.3.0
+loadMagnet();                                            // v1.3.1
 setInterval(updateCountdown, 250);         // v1.3.0: the countdown ticks
 initMain(); resizeOverlays(); wsConnect(); setTool('cursor');
 // Only run the periodic redraw when there are visible drawings or a visible cloud
