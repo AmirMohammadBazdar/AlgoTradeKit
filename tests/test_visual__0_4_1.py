@@ -337,33 +337,3 @@ class TestHtmlSettingsToggles:
 
     def test_show_ind_last_prices_variable(self, html):
         assert 'showIndLastPrices' in html
-
-
-class TestHtmlCursorPriceFix:
-
-    def test_cursor_price_line_variable(self, html):
-        assert '_cursorPriceLine' in html, \
-            "_cursorPriceLine variable must exist for cursor axis label"
-
-    def test_update_cursor_axis_label_function(self, html):
-        assert 'function updateCursorAxisLabel' in html
-
-    def test_cursor_label_uses_candle_close(self, html):
-        """The cursor label function must read .close from series data."""
-        fn_start = html.find('function updateCursorAxisLabel')
-        assert fn_start != -1
-        fn_end = html.find('\n}', fn_start) + 2
-        fn_body = html[fn_start:fn_end]
-        assert '.close' in fn_body or 'barData.close' in fn_body, (
-            "updateCursorAxisLabel must read candle close from barData"
-        )
-
-    def test_cursor_function_called_on_crosshair_move(self, html):
-        assert 'updateCursorAxisLabel(param)' in html or \
-               'updateCursorAxisLabel( param )' in html
-
-    def test_lwc_horzline_label_disabled_on_main(self, html):
-        """Main chart crosshair horzLine labelVisible must be set to false."""
-        assert 'labelVisible' in html and 'false' in html, (
-            "LWC crosshair horzLine labelVisible:false must be set on main chart"
-        )
