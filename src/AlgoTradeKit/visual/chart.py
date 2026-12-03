@@ -36,10 +36,13 @@ from __future__ import annotations
 
 import copy
 import json
+import math
+import numbers
 import threading
 import time
 import warnings
 from collections import deque
+from decimal import Decimal
 from pathlib import Path
 from typing import Literal
 
@@ -73,6 +76,11 @@ from .server import ChartServer
 #: may move before the open pages are told again.
 _CLOCK_SAMPLES = 10
 _CLOCK_RESEND_MS = 250
+
+#: Prices on the page (v1.3.1): the most decimals a chart shows, and how many of the
+#: newest closes a chart reads to work out its symbol's digits.
+_MAX_PRICE_PRECISION = 8
+_PRECISION_SAMPLE = 1000
 
 
 def _now_ms() -> int:
@@ -156,6 +164,14 @@ class Chart:
         and remove indicators; any other page only looks.  :meth:`show` opens
         the address with the key.  Keep that address as you keep a password.
         ``None`` (default): every page may, as before.
+    price_precision : int | None
+        How many decimals the page shows prices with (v1.3.1): the price axis and
+        its grid, the crosshair's label, the OHLC legend, the Fib levels and the
+        prices of lines and trades on the axis.  ``None`` (default) works it out
+        from the candles: the most decimals among the newest 1,000 closes, at
+        most 8 — EURUSD 1.08347 gives 5, XAUUSD 3905.86 gives 2.  Give it for
+        another number, or for a chart that gets its candles from :meth:`stream`
+        alone.  A whole number from 0 to 8.
     """
 
     def __init__(
@@ -174,6 +190,7 @@ class Chart:
         edit_key:           str | None = None,
         timezone:           str | None = None,
         source_timezone:    str | None = None,
+        price_precision:    int | None = None,
     ) -> None:
         if edit_key is not None and (not isinstance(edit_key, str) or not edit_key):
             raise ValueError(f"edit_key: {edit_key!r} is not a non-empty string")
@@ -186,6 +203,9 @@ class Chart:
         self.theme          = theme
         self.volume_in_main = volume_in_main
         self._style: dict   = check_style(style)     # v1.3.0: the program's colours
+        # v1.3.1: the decimals of the page's prices: the program's, else the candles'
+        self._price_precision: int | None = _check_price_precision(price_precision)
+        self._closes_digits:   int | None = None
 
         self._bars:       list[dict]          = []
         self._indicators: list[IndicatorSeries] = []
@@ -258,6 +278,7 @@ class Chart:
         display_timeframe: str | None = None,
         timeframes:        list[str] | None = None,
         style:             dict | None = None,
+        price_precision:   int | None = None,
     ) -> Chart:
         """
         Create a Chart pre-loaded with data from an AlgoTradeKit CSV file.
@@ -289,6 +310,8 @@ class Chart:
             toolbar.
         style
             The chart's colours (v1.3.0) — see :class:`Chart`.
+        price_precision
+            The decimals of the page's prices (v1.3.1) — see :class:`Chart`.
 
         Example
         -------
@@ -318,6 +341,7 @@ class Chart:
             display_timeframe=display_timeframe,
             timeframes=timeframes,
             style=style,
+            price_precision=price_precision,
         )
         chart.set_data(df, candle_range=candle_range)
         return chart
@@ -406,6 +430,15 @@ class Chart:
 
         return self
 
+    @property
+    def price_precision(self) -> int | None:
+        """How many decimals the page shows prices with (v1.3.1): the number given
+        to :class:`Chart`, else the one worked out from the candles' closes; ``None``
+        before the chart has any candle."""
+        if self._price_precision is not None:
+            return self._price_precision
+        return self._closes_digits
+
     def _frame_to_bars(self, df: pd.DataFrame) -> list[dict]:
         """
         Turn a (lower-cased) OHLCV frame into the browser's bar list.
@@ -446,8 +479,14 @@ class Chart:
                 else:
                     df["time"] = ts_vals.astype(int)
 
+        # v1.3.1: the candles' own closes tell the symbol's digits; a Heikin-Ashi
+        # close is an average of four prices, and the digits do not change with the
+        # way the candles are drawn
+        own_close = df["close"] if "close" in df.columns else None
         if self.chart_type == "heikinashi":
             df = self._to_heikinashi(df)
+            if own_close is not None:
+                df["_own_close"] = own_close
 
         required = {"open", "high", "low", "close"}
         missing  = required - set(df.columns)
@@ -460,6 +499,9 @@ class Chart:
         if self._candle_range is not None:
             df = self._apply_candle_range(df, self._candle_range)
         # ─────────────────────────────────────────────────────────────────
+
+        closes = df["_own_close"] if "_own_close" in df.columns else df["close"]
+        self._closes_digits = _closes_precision(closes.iloc[-_PRECISION_SAMPLE:].tolist())
 
         # Column arrays, not iterrows: the same bars, a hundred times faster, which a
         # chart built on a notifier's thread for a picture needs (v1.2.0) — that
@@ -2722,6 +2764,7 @@ class Chart:
             "buttons":          self._button_list(),
             "timezone":         self._timezone,
             "sourceTimezone":   self._source_timezone,
+            "pricePrecision":   self.price_precision,      # v1.3.1
             "bars":             self._bars,
             "indicators":       [i.to_dict() for i in self._indicators],
             "drawings":         [d.to_dict() for d in self._drawings],
@@ -2827,6 +2870,45 @@ def _local(seconds: int, zone, source: str | None = None):
         wall = _dt.datetime.fromtimestamp(int(seconds), tz=_dt.timezone.utc).replace(tzinfo=None)
         return wall.replace(tzinfo=ZoneInfo(source)).astimezone(zone or _dt.timezone.utc)
     return _dt.datetime.fromtimestamp(int(seconds), tz=zone or _dt.timezone.utc)
+
+
+def _check_price_precision(value) -> int | None:
+    """A chart's ``price_precision`` (v1.3.1): ``None``, or a whole number from 0 to 8."""
+    if value is None:
+        return None
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, numbers.Integral)
+        or not 0 <= value <= _MAX_PRICE_PRECISION
+    ):
+        raise ValueError(
+            f"price_precision must be a whole number from 0 to {_MAX_PRICE_PRECISION}, "
+            f"got {value!r}"
+        )
+    return int(value)
+
+
+def _closes_precision(closes) -> int | None:
+    """The digits a symbol's prices have, worked out from its *closes* (v1.3.1).
+
+    The most decimals among them, each rounded to 10 places first so that float
+    noise (1.0834700000000001) reads as the price it is, and at most 8: 1.08347
+    has 5, 3905.86 has 2, 50945.5 has 1.  ``None`` when there is no close.
+    """
+    best = None
+    for value in closes:
+        try:
+            price = float(value)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(price):
+            continue
+        exponent = Decimal(repr(round(price, 10))).normalize().as_tuple().exponent
+        digits = max(0, -exponent)
+        best = digits if best is None else max(best, digits)
+        if best >= _MAX_PRICE_PRECISION:
+            return _MAX_PRICE_PRECISION
+    return best
 
 
 def _check_zone(name, what: str) -> str | None:

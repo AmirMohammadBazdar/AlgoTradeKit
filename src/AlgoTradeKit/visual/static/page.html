@@ -756,8 +756,11 @@ window.addEventListener('message', ev => {
       break;
     case 'crosshair':
       if(!sync.crosshair) break;
-      if(SAME_TIME(lastCrosshair, msg.time)) break;             // an echo
-      lastCrosshair = msg.time;
+      // An echo has the same time and the same price (v1.3.1: the price is the
+      // pointer's, which moves inside one candle too)
+      if(lastCrosshair && SAME_TIME(lastCrosshair.time, msg.time)
+                       && lastCrosshair.price === msg.price) break;
+      lastCrosshair = {time: msg.time, price: msg.price};
       broadcast(id, {t: 'crosshair', time: msg.time, price: msg.price});
       break;
     case 'crosshair-clear':
