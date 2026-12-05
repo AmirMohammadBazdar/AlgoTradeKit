@@ -40,6 +40,7 @@ from ..strategy._types import StrategyMode, StrategyResult
 from ._config import SimulateConfig
 from ._engine import Simulate, SimulationStepper
 from ._position import ClosedTrade
+from ._position_math import closing_price
 from ._report import SimulateReport, build_report
 
 if TYPE_CHECKING:
@@ -320,20 +321,21 @@ def run_multi(
             wallet = stepper.wallet
             trade_id_seq = stepper.trade_id_seq
 
-        # Equity snapshot (all pairs combined)
+        # Equity snapshot (all pairs combined); a sell is valued at the ask
+        # under MetaTrader's rules (v1.4.0), as each pair's stepper values it
         all_open_now = [p for pp in open_per_pair for p in pp]
         all_closed_ts = sum(p.margin_amount for p in all_open_now)
-        unrealised = sum(
-            p.unrealised_pnl(
-                pair_ts_rows[  # Use the candle for this position's pair
-                    next(
-                        (pi for pi, pp in enumerate(open_per_pair) if p in pp),
-                        0,
-                    )
-                ].get(ts, {}).get("close", p.entry_price)
-            )
-            for p in all_open_now
-        )
+        unrealised = 0.0
+        for pi, pp in enumerate(open_per_pair):
+            pair_cfg = steppers[pi].config
+            for p in pp:
+                close = pair_ts_rows[pi].get(ts, {}).get("close")
+                mark = (
+                    p.entry_price
+                    if close is None
+                    else closing_price(p.direction, close, pair_cfg.spread, pair_cfg)
+                )
+                unrealised += p.unrealised_pnl(mark)
         equity = wallet + all_closed_ts + unrealised
         balance_history.append({"timestamp": ts, "wallet": wallet, "equity": equity})
 
