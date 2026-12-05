@@ -117,8 +117,11 @@ from ..simulate._position_math import (
     apply_partial_close,
     can_open_position,
     check_risk_free,
+    closing_price,
     compute_position_params,
+    is_classic,
     make_closed_trade,
+    margin_for,
     update_trailing_sl,
 )
 from ..strategy import Signal
@@ -982,10 +985,7 @@ class ExecutionEngine:
             reference_price - signal.stop_loss
         )
         risk_amount = pnl_per_price_unit * sl_distance
-        if cfg.is_metatrader():
-            margin_amount = risk_amount           # simplified MT5 margin model (sim parity)
-        else:
-            margin_amount = size * fill_price / cfg.leverage
+        margin_amount = margin_for(size, fill_price, risk_amount, cfg)  # sim parity
 
         pos = _InternalPosition(
             trade_id=self._trade_seq,
@@ -1056,6 +1056,11 @@ class ExecutionEngine:
         trailing part of C) with the exact shared maths, and push every
         SL change to the venue.
 
+        Under MetaTrader's rules (v1.4.0) a sell's peak and break-even are
+        measured at the ask (the candle's bid plus the spread) and the
+        excursion at the candle's extremes: the state the simulator's walk of
+        the same candle ends in, when the candle closes nothing.
+
         No close detection happens here — the armed venue SL/TP orders do
         the closing and detects their fills.  A venue modify failure
         emits ``ERROR`` and reverts the internal SL (and its ``sl_history``
@@ -1069,6 +1074,7 @@ class ExecutionEngine:
         low = float(candle["low"])
         close = float(candle["close"])
         cfg = self._sim_config
+        classic = is_classic(cfg)
 
         #: a venue SL modify that failed right after a ladder fill is
         # retried here every closed candle until it lands — the realized
@@ -1087,18 +1093,31 @@ class ExecutionEngine:
                 self._error("ladder_sl_move", message,
                             details={"trade_id": trade.pos.trade_id})
 
-        # A. trailing peak + excursion tracking (engine step A)
+        # A. trailing peak + excursion tracking (engine step A; under
+        #    MetaTrader's rules the walk's, at the price each side closes at)
         for trade in self._trades:
             pos = trade.pos
-            pos.update_trailing_peak(high if pos.direction == "long" else low)
-            pos.update_excursion(close)
+            if classic:
+                pos.update_trailing_peak(high if pos.direction == "long" else low)
+                pos.update_excursion(close)
+                continue
+            side_high = closing_price(pos.direction, high, cfg.spread, cfg)
+            side_low = closing_price(pos.direction, low, cfg.spread, cfg)
+            pos.update_trailing_peak(side_high if pos.direction == "long" else side_low)
+            pos.update_excursion(side_low)
+            pos.update_excursion(side_high)
 
         # B. risk-free break-even (engine step B — not in multi-RR mode)
         if cfg.risk_free_enabled and cfg.tp_mode != TP_MODE_MULTI_RR:
             for trade in list(self._trades):
                 pos = trade.pos
                 old_sl = pos.stop_loss
-                check_risk_free(pos, high, low, cfg)
+                check_risk_free(
+                    pos,
+                    closing_price(pos.direction, high, cfg.spread, cfg),
+                    closing_price(pos.direction, low, cfg.spread, cfg),
+                    cfg,
+                )
                 if pos.stop_loss == old_sl:
                     continue
                 try:
@@ -1229,6 +1248,8 @@ class ExecutionEngine:
         (MT5 always; futures only for degraded levels), a zero-size level is
         an SL-advance-only move.  One candle gapping through several levels
         processes them in order, exactly like the sim's ``check_close``.
+        Under MetaTrader's rules (v1.4.0) a sell's level is reached by the
+        ask: the low plus the spread.
         """
         self._require_started()
         cfg = self._sim_config
@@ -1241,7 +1262,7 @@ class ExecutionEngine:
                 if pos.direction == "long":
                     touched = high >= pos.next_tp
                 else:
-                    touched = low <= pos.next_tp
+                    touched = closing_price(pos.direction, low, cfg.spread, cfg) <= pos.next_tp
                 if not touched:
                     break
                 level_idx = pos.last_rr_hit
