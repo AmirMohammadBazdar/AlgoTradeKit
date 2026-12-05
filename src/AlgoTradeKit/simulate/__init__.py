@@ -74,6 +74,7 @@ String constants (for SimulateConfig fields)
     TP_MODE_*            SL_MODE_*
     REPORT_MODE_*        (v0.7.0)
     EVENT_*              (v1.0.0 — LiveSimulation on_event dict types)
+    RULES_METATRADER     RULES_CLASSIC   (v1.4.0 — SimulateConfig.rules)
 """
 
 from ._config import (
@@ -86,6 +87,8 @@ from ._config import (
     REPORT_MODE_NONE,
     REPORT_MODE_SAVE,
     REPORT_MODE_WEBPAGE,
+    RULES_CLASSIC,
+    RULES_METATRADER,
     SIZING_FIXED_AMOUNT,
     SIZING_FIXED_LOT,
     SIZING_RISK_PERCENT,
@@ -148,6 +151,9 @@ __all__ = [
     "REPORT_MODE_WEBPAGE",
     "REPORT_MODE_SAVE",
     "REPORT_MODE_BOTH",
+    # v1.4.0 rules
+    "RULES_METATRADER",
+    "RULES_CLASSIC",
     # Engine
     "Simulate",
     "SimulationStepper",
