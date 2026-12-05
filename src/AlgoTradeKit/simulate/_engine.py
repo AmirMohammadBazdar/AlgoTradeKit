@@ -31,6 +31,12 @@ Position life-cycle per candle (in order)
 4. Force-close positions on ``ExitSignal`` (when configured).
 5. Open new positions from entry ``Signal``s at this candle.
 6. Record equity snapshot to ``balance_history``.
+
+Under MetaTrader's rules (``SimulateConfig.rules``, v1.4.0, the default) steps
+1–2 happen inside step 3, at each point of the candle's path
+(``_position_math.check_close``); a sell is valued, force-closed and closed
+at the end of data at the ask.  ``rules="classic"`` runs the steps above as
+1.3.0 did, to the cent.
 """
 
 from __future__ import annotations
@@ -56,7 +62,9 @@ from ._position_math import (
     can_open_position,
     check_close,
     check_risk_free,
+    closing_price,
     compute_position_params,
+    is_classic,
     make_closed_trade,
 )
 from ._report import SimulateReport, build_report
@@ -204,6 +212,10 @@ class SimulationStepper:
         self._symbol = config.symbol
         self._last_ts: int | None = None
         self._last_close: float | None = None
+        self._last_spread: float = config.spread
+        # MetaTrader's rules (v1.4.0): the way the last candle was walked, for a
+        # candle with close == open after it (a first one counts as rising)
+        self._prev_rising = False
         self._finalized = False
 
     # ------------------------------------------------------------------
@@ -229,7 +241,10 @@ class SimulationStepper:
             One closed candle with at least ``timestamp`` (UTC ms),
             ``open``, ``high``, ``low``, ``close`` keys — the
             library-standard candle dict works as-is (extra keys such as
-            ``volume`` are ignored).  Never mutated.
+            ``volume`` are ignored).  Its prices are bids.  Under
+            MetaTrader's rules (v1.4.0) it may carry ``ask``: this step's
+            spread is then ``ask − close``; a tick is a candle whose four
+            prices are equal.  Never mutated.
         signals : Sequence[Signal]
             Entry signals generated **on this candle**, in strategy order.
         exit_signals : Sequence[ExitSignal]
@@ -259,29 +274,52 @@ class SimulationStepper:
         c_low    = float(candle["low"])
         c_close  = float(candle["close"])
 
-        # -------------------------------------------------------
-        # A. Update trailing peak + excursion tracking
-        #    Trailing SL is applied later inside check_close, AFTER
-        #    the gap-open check, so a freshly-advanced SL cannot
-        #    falsely trigger a "gap" close on the same candle.
-        # -------------------------------------------------------
-        for pos in open_positions:
-            pos.update_trailing_peak(c_high if pos.direction == "long" else c_low)
-            pos.update_excursion(c_close)
-
-        # -------------------------------------------------------
-        # B. Activate risk-free SL (if enabled & not multi-RR)
-        # -------------------------------------------------------
-        if config.risk_free_enabled and config.tp_mode != TP_MODE_MULTI_RR:
+        classic = is_classic(config)
+        spread = config.spread
+        rising = True
+        if classic:
+            # -------------------------------------------------------
+            # A. Update trailing peak + excursion tracking
+            #    Trailing SL is applied later inside check_close, AFTER
+            #    the gap-open check, so a freshly-advanced SL cannot
+            #    falsely trigger a "gap" close on the same candle.
+            #    (Under MetaTrader's rules the walk does A and B at
+            #    each point of the candle's path, inside check_close.)
+            # -------------------------------------------------------
             for pos in open_positions:
-                check_risk_free(pos, c_high, c_low, config)
+                pos.update_trailing_peak(c_high if pos.direction == "long" else c_low)
+                pos.update_excursion(c_close)
+
+            # -------------------------------------------------------
+            # B. Activate risk-free SL (if enabled & not multi-RR)
+            # -------------------------------------------------------
+            if config.risk_free_enabled and config.tp_mode != TP_MODE_MULTI_RR:
+                for pos in open_positions:
+                    check_risk_free(pos, c_high, c_low, config)
+        else:
+            # MetaTrader's rules (v1.4.0): this step's spread, and the way the
+            # candle is walked — a candle with close == open goes the other way
+            # from the one before it
+            ask = candle.get("ask") if hasattr(candle, "get") else None
+            if ask is not None:
+                spread = float(ask) - c_close
+            if c_close != c_open:
+                rising = c_close > c_open
+            else:
+                rising = not self._prev_rising
+            self._prev_rising = rising
 
         # -------------------------------------------------------
         # C. Check SL / TP close for all open positions
-        #    (may yield zero, one, or several partial+final events)
+        #    (may yield zero, one, or several partial+final events).
+        #    check_close always gets the bid candle: a program that
+        #    replaces _engine.check_close keeps its inputs.
         # -------------------------------------------------------
         newly_closed: list[_InternalPosition] = []
         for pos in open_positions:
+            if not classic:
+                pos.bar_rising = rising
+                pos.bar_spread = spread
             events = check_close(pos, c_open, c_high, c_low, c_close, config, ts)
             for exit_price, reason, closed_size in events:
                 ct = make_closed_trade(pos, exit_price, reason, ts, config, closed_size)
@@ -294,8 +332,16 @@ class SimulationStepper:
         for pos in newly_closed:
             open_positions.remove(pos)
 
+        if not classic:
+            # The candle's extremes for what stays open: the walk has seen them
+            # already; a position a replaced check_close kept is tracked too.
+            for pos in open_positions:
+                pos.update_excursion(closing_price(pos.direction, c_low, spread, config))
+                pos.update_excursion(closing_price(pos.direction, c_high, spread, config))
+
         # -------------------------------------------------------
-        # D. Force-close on ExitSignal
+        # D. Force-close on ExitSignal (a sell at the ask under
+        #    MetaTrader's rules: the exit price is a bid)
         # -------------------------------------------------------
         if config.force_close_on_exit_signal and open_positions:
             exit_sigs = exit_signals
@@ -306,7 +352,13 @@ class SimulationStepper:
                     else c_close
                 )
                 for pos in open_positions[:]:
-                    ct = make_closed_trade(pos, exit_price, CLOSE_REASON_FC, ts, config)
+                    ct = make_closed_trade(
+                        pos,
+                        closing_price(pos.direction, exit_price, spread, config),
+                        CLOSE_REASON_FC,
+                        ts,
+                        config,
+                    )
                     wallet += pos.margin_amount + ct.gross_pnl
                     closed_trades.append(ct)
                 open_positions.clear()
@@ -318,7 +370,9 @@ class SimulationStepper:
             if not can_open_position(sig, open_positions, config):
                 continue
 
-            params = compute_position_params(sig, config, wallet)
+            params = compute_position_params(
+                sig, config, wallet, spread=None if classic else spread
+            )
             if params is None:
                 continue
 
@@ -361,7 +415,10 @@ class SimulationStepper:
         # F. Record equity snapshot
         # -------------------------------------------------------
         if self.record_balance_history:
-            unrealised = sum(p.unrealised_pnl(c_close) for p in open_positions)
+            unrealised = sum(
+                p.unrealised_pnl(closing_price(p.direction, c_close, spread, config))
+                for p in open_positions
+            )
             equity = (
                 wallet
                 + sum(p.margin_amount for p in open_positions)
@@ -377,6 +434,7 @@ class SimulationStepper:
         self.trade_id_seq = trade_id_seq
         self._last_ts = ts
         self._last_close = c_close
+        self._last_spread = spread
 
         return closed_trades[closed_before:]
 
@@ -387,7 +445,8 @@ class SimulationStepper:
     def finalize(self) -> list[ClosedTrade]:
         """
         Close every remaining open position at the last stepped candle's
-        close price (``CLOSE_REASON_EOD``) and freeze the stepper.
+        close price (``CLOSE_REASON_EOD``) and freeze the stepper — a sell at
+        the ask under MetaTrader's rules (v1.4.0).
 
         Idempotent: a second call does nothing and returns ``[]``.  A
         stepper that never stepped finalizes to ``[]`` as well.  After
@@ -409,9 +468,10 @@ class SimulationStepper:
         closed_before = len(self.closed_trades)
 
         for pos in self.open_positions:
-            ct = make_closed_trade(
-                pos, self._last_close, CLOSE_REASON_EOD, self._last_ts, self.config
+            exit_price = closing_price(
+                pos.direction, self._last_close, self._last_spread, self.config
             )
+            ct = make_closed_trade(pos, exit_price, CLOSE_REASON_EOD, self._last_ts, self.config)
             wallet += pos.margin_amount + ct.gross_pnl
             self.closed_trades.append(ct)
 
