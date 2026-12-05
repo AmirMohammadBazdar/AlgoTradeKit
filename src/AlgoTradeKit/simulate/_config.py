@@ -23,6 +23,8 @@ Two construction styles are supported::
 
 from __future__ import annotations
 
+import math
+import numbers
 from dataclasses import dataclass, field
 
 
@@ -60,6 +62,10 @@ REPORT_MODE_WEBPAGE = "webpage"   # Open interactive report in browser
 REPORT_MODE_SAVE    = "save"      # Save report as standalone HTML file
 REPORT_MODE_BOTH    = "both"      # Open in browser AND save HTML file
 
+#: The rules a position is filled and closed by (v1.4.0).
+RULES_METATRADER = "metatrader"  # MetaTrader's: bid and ask, each candle walked (default)
+RULES_CLASSIC = "classic"  # 1.3.0's: the spread on the entry, bid candles for both sides
+
 
 # ---------------------------------------------------------------------------
 # SimulateConfig
@@ -82,8 +88,46 @@ class SimulateConfig:
     leverage : float
         Leverage multiplier (default: 1.0 = no leverage).  Must be > 0.
     spread : float
-        Bid-ask spread added to entry on buy and subtracted on sell, in price
-        units (default: 0.0).  E.g. 0.003 = $0.003 per unit.
+        Bid-ask spread in price units (default: 0.0).  E.g. 0.003 = $0.003 per
+        unit.  The candles are bid prices and the ask is the bid plus the spread.
+        Under ``rules="metatrader"`` a buy opens at the ask and closes at the
+        bid, a sell opens at the bid and closes at the ask; under
+        ``rules="classic"`` the spread is added to a buy's entry and taken off a
+        sell's.
+    rules : str
+        How positions are filled and closed (v1.4.0):
+
+        * ``"metatrader"`` (default) — as MetaTrader does it.  A signal's price
+          is a bid, the chart's price: a buy fills at it plus the spread, a sell
+          at it.  A sell's stop and targets are reached by the ask.  Each candle
+          is walked along MetaTrader's path — open, then the low (a candle that
+          closed up) or the high (one that closed down), the other extreme, the
+          close; a candle with ``close == open`` goes the other way from the
+          candle before it, and a first one counts as rising.  At each point,
+          in turn: the stop, the targets, then break-even and trailing from
+          the price reached.  A stop or target the open has already passed
+          fills at the open.  A candle mapping may carry ``ask``: that step's
+          spread is then ``ask − close``; a tick is a candle whose four prices
+          are equal.
+        * ``"classic"`` — 1.3.0's rules, giving its results to the cent: the
+          spread is paid on the entry of both sides, both sides' stops and
+          targets are tested on the bid candles, and a candle that reaches both
+          counts the target first when it closed up.
+    contract_size : float | None
+        The venue's contract size (v1.4.0): units of the asset in one lot — 100
+        for XAUUSD at most MetaTrader brokers, 100 000 for EURUSD.  With
+        ``exchange_type="metatrader"`` it replaces the fixed lot table: lots =
+        risk ÷ (stop distance × contract size), rounded down to ``volume_step``;
+        profit = price change × contract size × lots, in the symbol's profit
+        currency; margin = lots × contract size × price ÷ ``leverage`` (so set
+        the account's leverage too).  ``fixed_lot`` sizing uses the same maths.
+        ``None`` (default) — the fixed table, as before.
+    volume_min : float | None
+        The smallest lot the venue takes (v1.4.0).  With ``contract_size``, a
+        signal whose size rounds below it opens nothing.  ``None`` — no minimum.
+    volume_step : float | None
+        The venue's lot step (v1.4.0).  With ``contract_size``, every size is
+        rounded down to a multiple of it.  ``None`` — not rounded.
     commission_type : str
         How trading costs are charged: ``"percentage"``, ``"per_lot"``, or
         ``"fixed"`` (default: ``"percentage"``).
@@ -289,6 +333,23 @@ class SimulateConfig:
     """
 
     # ------------------------------------------------------------------
+    # Rules and the venue's contract (v1.4.0) — after every older field, so
+    # a config built from positional arguments keeps its meaning
+    # ------------------------------------------------------------------
+    rules: str = RULES_METATRADER
+    """How positions are filled and closed: ``"metatrader"`` or ``"classic"``."""
+
+    contract_size: float | None = None
+    """The venue's contract size; with ``exchange_type="metatrader"`` it replaces
+    the fixed lot table.  ``None`` — the table."""
+
+    volume_min: float | None = None
+    """The venue's smallest lot (with ``contract_size``).  ``None`` — no minimum."""
+
+    volume_step: float | None = None
+    """The venue's lot step (with ``contract_size``).  ``None`` — not rounded."""
+
+    # ------------------------------------------------------------------
     # Validation
     # ------------------------------------------------------------------
 
@@ -309,6 +370,25 @@ class SimulateConfig:
                 f"'{EXCHANGE_TYPE_EXCHANGE}' or '{EXCHANGE_TYPE_METATRADER}', "
                 f"got {self.exchange_type!r}."
             )
+        if self.rules not in (RULES_METATRADER, RULES_CLASSIC):
+            raise ValueError(
+                f"SimulateConfig.rules must be '{RULES_METATRADER}' or '{RULES_CLASSIC}', "
+                f"got {self.rules!r}."
+            )
+        for name in ("contract_size", "volume_min", "volume_step"):
+            value = getattr(self, name)
+            if value is None:
+                continue
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, numbers.Real)
+                or not math.isfinite(value)
+                or value <= 0
+            ):
+                raise ValueError(
+                    f"SimulateConfig.{name} must be a number > 0, or None, got {value!r}."
+                )
+            setattr(self, name, float(value))
         if self.commission_type not in (
             COMMISSION_TYPE_PERCENTAGE, COMMISSION_TYPE_PER_LOT, COMMISSION_TYPE_FIXED
         ):
@@ -394,6 +474,8 @@ class SimulateConfig:
             parts.append(f"[{levels}]")
         if self.compound:
             parts.append("compound")
+        if self.rules == RULES_CLASSIC:
+            parts.append("classic")  # v1.4.0: the default rules keep 1.3.0's ids
         return "_".join(parts)
 
     # ------------------------------------------------------------------
