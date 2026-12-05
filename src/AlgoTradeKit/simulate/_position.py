@@ -53,7 +53,9 @@ class _InternalPosition:
     direction : str
         ``"long"`` or ``"short"``.
     entry_price : float
-        Actual fill price (close of signal candle ± spread).
+        Actual fill price: the signal's price plus the spread for a buy (the
+        ask); for a sell the signal's price under MetaTrader's rules (the bid),
+        minus the spread under ``rules="classic"``.
     raw_entry_price : float
         Signal's ``entry_price`` before spread is applied.
     stop_loss : float
@@ -84,6 +86,8 @@ class _InternalPosition:
         ``risk_amount / sl_distance`` — scales price move to dollar PnL.
     peak_price : float
         Most favourable price seen since entry (for trailing SL and posbox).
+        Under MetaTrader's rules a sell's prices are asks: its peak is the
+        lowest ask.
     next_tp : float | None
         In ``"multi_rr"`` mode: the next TP level price to watch for.
     last_rr_hit : int
@@ -99,7 +103,19 @@ class _InternalPosition:
 
         Populated at position open and whenever the SL moves (multi-RR TP
         hit or trailing update).  Consumed by the visual module to draw
-        dynamic SL/TP line segments on the candle chart.
+        dynamic SL/TP line segments on the candle chart.  A candle adds at
+        most one trailing record, holding where the trail ended in it.
+    bar_rising : bool | None
+        The candle being walked (v1.4.0, MetaTrader's rules): whether it goes
+        to its low first.  ``SimulationStepper`` sets it before each
+        ``check_close``, so a program that replaces ``_engine.check_close``
+        and hands a position on to the library's ``check_close`` walks the
+        candle the same way.  ``None`` — read from the candle itself (a
+        candle with ``close == open`` then counts as rising).
+    bar_spread : float | None
+        That candle's spread (v1.4.0), set the same way: ``ask − close`` of a
+        candle that carries an ``ask``, else the config's.  ``None`` — the
+        config's ``spread``.
     """
 
     __slots__ = (
@@ -118,6 +134,8 @@ class _InternalPosition:
         "_max_favourable",          # float — best unrealised PnL seen
         "_max_adverse",             # float — worst unrealised PnL seen (abs)
         "sl_history",               # list[dict] — SL-state change log (v0.7.4)
+        "bar_rising",  # bool | None — the walked candle's way (v1.4.0)
+        "bar_spread",  # float | None — the walked candle's spread (v1.4.0)
     )
 
     def __init__(
@@ -165,6 +183,9 @@ class _InternalPosition:
         self._max_adverse: float = 0.0
         # SL history — initialised with the entry state (v0.7.4)
         self.sl_history: list = []
+        # The candle being walked under MetaTrader's rules (v1.4.0)
+        self.bar_rising: bool | None = None
+        self.bar_spread: float | None = None
 
     # ------------------------------------------------------------------
     # PnL helpers
@@ -228,9 +249,10 @@ class ClosedTrade:
     close_time : int
         Exit candle open-time in UTC ms.
     entry_price : float
-        Fill price at entry (after spread).
+        Fill price at entry: a buy's ask; a sell's bid under MetaTrader's rules
+        (v1.4.0), its signal price minus the spread under ``rules="classic"``.
     exit_price : float
-        Fill price at exit.
+        Fill price at exit: a buy's bid; a sell's ask under MetaTrader's rules.
     initial_stop_loss : float
         SL price at time of entry.
     final_stop_loss : float
@@ -295,7 +317,8 @@ class ClosedTrade:
     peak_price : float
         The most favourable price reached during the lifetime of the
         position.  For a long, this is the highest high seen while the
-        position was open; for a short, the lowest low.  Used by the
+        position was open; for a short, the lowest low (the lowest ask under
+        MetaTrader's rules, v1.4.0).  Used by the
         visual module as the top of the position box when ``sl_mode`` is
         ``"trailing"`` (the peak marks where the trailing SL last moved
         to its highest / tightest level).  (v0.7.4)
