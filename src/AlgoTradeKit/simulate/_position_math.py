@@ -28,15 +28,28 @@ Design contract
       pnl = direction_factor × (exit_price − entry_price) × pnl_per_price_unit
 
   where ``pnl_per_price_unit = risk_amount / sl_distance`` for risk-based
-  sizing, or ``size × pip_value / pip_size`` for fixed-lot MT5 sizing.
+  sizing, or ``size × pip_value / pip_size`` for fixed-lot MT5 sizing
+  (``lots × contract_size`` when the venue's contract size is given, v1.4.0).
+
+Rules (v1.4.0)
+--------------
+``config.rules`` decides how a position fills and closes.  Under
+``"metatrader"`` (the default) the candles are bids and the ask is the bid
+plus the spread: a buy opens at the ask and closes at the bid, a sell opens
+at the bid and closes at the ask, and ``check_close`` walks each candle
+along MetaTrader's path.  ``"classic"`` keeps 1.3.0's rules, to the cent.
 """
 
 from __future__ import annotations
+
+import math
 
 from ._config import (
     COMMISSION_TYPE_FIXED,
     COMMISSION_TYPE_PER_LOT,
     COMMISSION_TYPE_PERCENTAGE,
+    RULES_CLASSIC,
+    RULES_METATRADER,
     SIZING_FIXED_LOT,
     SIZING_RISK_PERCENT,
     SL_MODE_TRAILING,
@@ -59,6 +72,29 @@ from ._position import (
 # Tolerance below which a position's remaining size is treated as fully
 # closed (avoids float dust keeping a ~0-size position open forever).
 SIZE_EPSILON = 1e-9
+
+
+# ---------------------------------------------------------------------------
+# Rules (v1.4.0)
+# ---------------------------------------------------------------------------
+
+
+def is_classic(config: SimulateConfig) -> bool:
+    """True under ``rules="classic"`` — 1.3.0's fills and candle order."""
+    return getattr(config, "rules", RULES_METATRADER) == RULES_CLASSIC
+
+
+def closing_price(direction: str, bid: float, spread: float, config: SimulateConfig) -> float:
+    """
+    The price a position of *direction* closes at while the bid is *bid*.
+
+    Under MetaTrader's rules a sell closes at the ask, ``bid + spread``; a buy,
+    and both sides under ``rules="classic"``, at the bid.  A force-close, the end
+    of data and the equity snapshots value positions at it.
+    """
+    if direction == "short" and not is_classic(config):
+        return bid + spread
+    return bid
 
 
 # ---------------------------------------------------------------------------
@@ -168,29 +204,59 @@ def update_trailing_sl(
     Records a SL-state change in ``pos.sl_history`` whenever the SL
     actually advances (v0.7.4).
     """
-    if config.sl_mode != SL_MODE_TRAILING:
+    new_sl = _trailing_level(pos, config)
+    if new_sl is None:
         return
+    pos.stop_loss = new_sl
+    pos.sl_history.append(
+        {
+            "time": timestamp,
+            "sl": new_sl,
+            "next_tp": pos.next_tp,
+        }
+    )
+
+
+def _trailing_level(pos: _InternalPosition, config: SimulateConfig) -> float | None:
+    """The stop the trail puts *pos* at from its peak, when it is tighter than
+    the stop it has; ``None`` otherwise, or when the stop does not trail."""
+    if config.sl_mode != SL_MODE_TRAILING:
+        return None
 
     trail_pct = config.trailing_sl_percent / 100.0
 
     if pos.direction == "long":
         new_sl = pos.peak_price * (1.0 - trail_pct)
-        if new_sl > pos.stop_loss:
-            pos.stop_loss = new_sl
-            pos.sl_history.append({
-                "time": timestamp,
-                "sl": new_sl,
-                "next_tp": pos.next_tp,
-            })
-    else:  # short
-        new_sl = pos.peak_price * (1.0 + trail_pct)
-        if new_sl < pos.stop_loss:
-            pos.stop_loss = new_sl
-            pos.sl_history.append({
-                "time": timestamp,
-                "sl": new_sl,
-                "next_tp": pos.next_tp,
-            })
+        return new_sl if new_sl > pos.stop_loss else None
+    new_sl = pos.peak_price * (1.0 + trail_pct)  # short
+    return new_sl if new_sl < pos.stop_loss else None
+
+
+def _trail_in_candle(
+    pos: _InternalPosition,
+    config: SimulateConfig,
+    timestamp: int,
+    record: int | None,
+) -> int | None:
+    """
+    ``update_trailing_sl`` at one point of a walked candle (MetaTrader's rules).
+
+    A candle keeps one trailing record in ``pos.sl_history``, as it does under
+    the classic rules and in the live trader: a later move in the same candle
+    replaces the record this candle made, while it is still the last one.  It
+    is replaced by a new dict, so a slice closed earlier keeps its own.
+    Returns the index of this candle's record.
+    """
+    new_sl = _trailing_level(pos, config)
+    if new_sl is None:
+        return record
+    pos.stop_loss = new_sl
+    state = {"time": timestamp, "sl": new_sl, "next_tp": pos.next_tp}
+    if record is not None and record == len(pos.sl_history) - 1:
+        pos.sl_history[record] = state
+        return record
+    pos.sl_history.append(state)
+    return len(pos.sl_history) - 1
 
 
 def check_risk_free(
@@ -235,10 +301,114 @@ def check_close(
     """
     Determine whether *pos* should close (fully or partially) on this candle.
 
+    The candle's four prices are bids, under both rules.  Under MetaTrader's
+    rules (``config.rules``, v1.4.0) the candle is walked along MetaTrader's
+    path, with a sell's stop and targets reached by the ask; under
+    ``"classic"`` it is 1.3.0's check, to the cent.  The name, the arguments
+    and the events are those of every release before, so a program that
+    replaces ``_engine.check_close`` and hands a position on to this function
+    keeps working.
+
     Returns
     -------
     list[tuple[float, str, float]]
         Zero or more ``(exit_price, close_reason, closed_size)`` events.
+    """
+    if is_classic(config):
+        return _check_close_classic(
+            pos, candle_open, candle_high, candle_low, candle_close, config, timestamp
+        )
+    return _walk_candle(pos, candle_open, candle_high, candle_low, candle_close, config, timestamp)
+
+
+def _walk_candle(
+    pos: _InternalPosition,
+    candle_open: float,
+    candle_high: float,
+    candle_low: float,
+    candle_close: float,
+    config: SimulateConfig,
+    timestamp: int,
+) -> list[tuple[float, str, float]]:
+    """
+    ``check_close`` under MetaTrader's rules: the candle walked along its path.
+
+    The path goes open → low → high → close for a candle that rises, and open
+    → high → low → close for one that falls (``pos.bar_rising``, set by the
+    stepper: a candle with ``close == open`` goes the other way from the candle
+    before it).  A long closes at the bid, a short at the ask — the bid plus
+    the candle's spread (``pos.bar_spread``).  At each point, in turn:
+
+    1. the stop: passed already at the open → it fills at the open (a gap);
+       reached on the way to a later point → it fills at the stop's price;
+    2. the targets, level after level, the same way (a gap fills at the open);
+    3. then the excursion, the peak, break-even (``risk_free_*``) and the
+       trailing stop, from the price reached — they hold from the next point.
+
+    Mutates *pos*'s stop and ladder state as the classic check does; its size
+    is left to the caller (``apply_partial_close`` per event).
+    """
+    is_long = pos.direction == "long"
+    spread = config.spread if pos.bar_spread is None else pos.bar_spread
+    rising = pos.bar_rising
+    if rising is None:
+        rising = candle_close >= candle_open  # a candle alone: a doji counts as rising
+    if rising:
+        path = (candle_open, candle_low, candle_high, candle_close)
+    else:
+        path = (candle_open, candle_high, candle_low, candle_close)
+    shift = 0.0 if is_long else spread
+    break_even = config.risk_free_enabled and config.tp_mode != TP_MODE_MULTI_RR
+
+    events: list[tuple[float, str, float]] = []
+    remaining = pos.size
+    trail_record: int | None = None
+
+    for point, bid in enumerate(path):
+        price = bid + shift
+        at_open = point == 0
+
+        # 1. The stop
+        if (price <= pos.stop_loss) if is_long else (price >= pos.stop_loss):
+            fill = price if at_open else pos.stop_loss
+            pos.update_excursion(fill)
+            events.append((fill, sl_reason(pos), remaining))
+            return events
+
+        # 2. The targets, in order
+        while pos.next_tp is not None and (
+            (price >= pos.next_tp) if is_long else (price <= pos.next_tp)
+        ):
+            fill = price if at_open else pos.next_tp
+            pos.update_excursion(fill)
+            pos.update_trailing_peak(fill)  # the price it traded at
+            fully_closed, remaining = handle_tp_level_hit(
+                pos, fill, config, events, remaining, timestamp
+            )
+            if fully_closed:
+                return events
+
+        # 3. Break-even and trailing from the price reached
+        pos.update_excursion(price)
+        pos.update_trailing_peak(price)
+        if break_even:
+            check_risk_free(pos, price, price, config)
+        trail_record = _trail_in_candle(pos, config, timestamp, trail_record)
+
+    return events
+
+
+def _check_close_classic(
+    pos: _InternalPosition,
+    candle_open: float,
+    candle_high: float,
+    candle_low: float,
+    candle_close: float,
+    config: SimulateConfig,
+    timestamp: int,
+) -> list[tuple[float, str, float]]:
+    """
+    ``check_close`` under ``rules="classic"`` — 1.3.0's check, unchanged.
 
     Priority / ordering
     -------------------
@@ -498,6 +668,8 @@ def compute_position_params(
     sig,                   # Signal
     config: SimulateConfig,
     wallet: float,
+    *,
+    spread: float | None = None,
 ) -> tuple | None:
     """
     Compute all sizing parameters for a new position.
@@ -505,19 +677,38 @@ def compute_position_params(
     ``sig.risk_multiplier`` (default ``1.0``) scales whatever size/risk this
     signal would otherwise receive from *config* — see ``Signal.risk_multiplier``.
 
+    The signal's price is a bid.  A buy fills at it plus the spread (the ask);
+    a sell at it under MetaTrader's rules, at it minus the spread under
+    ``rules="classic"`` (v1.4.0).  The stop distance, and so the size, is
+    measured from that fill.  *spread* is this step's spread (a candle that
+    carries its own ``ask``); ``None`` — the config's.
+
+    With ``exchange_type="metatrader"`` and the venue's ``contract_size``
+    (v1.4.0), lots = risk ÷ (stop distance × contract size), rounded down to
+    ``volume_step``; a size under ``volume_min`` opens nothing; the margin is
+    lots × contract size × price ÷ leverage.
+
     Returns
     -------
     tuple | None
         ``(margin_amount, size, pnl_per_price_unit, risk_amount,
            commission, spread_paid, tp_level_prices, fill_price)``
         ``None`` when the position cannot be opened (insufficient funds,
-        invalid SL distance, or impossible leverage ratio).
+        invalid SL distance, impossible leverage ratio, or a size the venue
+        does not take).
     """
     direction = sig.direction
     direction_factor = 1.0 if direction == "long" else -1.0
+    if spread is None:
+        spread = config.spread
 
-    # Apply spread to get actual fill price
-    fill_price = sig.entry_price + (config.spread if direction == "long" else -config.spread)
+    # The fill: a buy at the ask; a sell at the bid, or (classic) the bid − spread
+    if direction == "long":
+        fill_price = sig.entry_price + spread
+    elif is_classic(config):
+        fill_price = sig.entry_price - spread
+    else:
+        fill_price = sig.entry_price
 
     # SL distance from fill price (use signal's SL unchanged)
     sl_distance = abs(fill_price - sig.stop_loss)
@@ -525,6 +716,7 @@ def compute_position_params(
         return None
 
     is_mt5 = config.is_metatrader()
+    contract_size = getattr(config, "contract_size", None) if is_mt5 else None
 
     # ------------------------------------------------------------------
     # Determine risk_amount ($ at risk) — not needed for fixed_lot yet
@@ -535,7 +727,14 @@ def compute_position_params(
     pnl_per_price_unit: float
     commission: float
 
-    if config.position_sizing == SIZING_FIXED_LOT:
+    if contract_size is not None:
+        # ---- The venue's contract (v1.4.0): lots, profit and margin from it ----
+        sized = _contract_sizing(sig, config, wallet, sl_distance, fill_price, contract_size)
+        if sized is None:
+            return None
+        size, pnl_per_price_unit, risk_amount, margin_amount, commission = sized
+
+    elif config.position_sizing == SIZING_FIXED_LOT:
         # ---- Fixed-lot: size is specified directly ----
         fixed_l = config.fixed_lot * sig.risk_multiplier
 
@@ -546,7 +745,7 @@ def compute_position_params(
             pnl_per_price_unit = fixed_l * pip_value / pip_size
             risk_amount = pnl_per_price_unit * sl_distance
             size = fixed_l
-            margin_amount = risk_amount  # simplified MT5 margin model
+            margin_amount = margin_for(size, fill_price, risk_amount, config)
 
             if config.commission_type == COMMISSION_TYPE_PER_LOT:
                 commission = fixed_l * config.commission
@@ -560,7 +759,7 @@ def compute_position_params(
             size = fixed_l
             pnl_per_price_unit = size   # $1 price move → $size gain/loss
             risk_amount = size * sl_distance
-            margin_amount = size * fill_price / config.leverage
+            margin_amount = margin_for(size, fill_price, risk_amount, config)
 
             if config.commission_type == COMMISSION_TYPE_PERCENTAGE:
                 commission = (size * fill_price) * config.commission * 2.0
@@ -586,7 +785,7 @@ def compute_position_params(
             if lots <= 0:
                 return None
             size = lots
-            margin_amount = risk_amount   # simplified MT5 margin
+            margin_amount = margin_for(size, fill_price, risk_amount, config)
             pnl_per_price_unit = risk_amount / sl_distance
 
             if config.commission_type == COMMISSION_TYPE_PER_LOT:
@@ -605,7 +804,7 @@ def compute_position_params(
                 return None
 
             size = risk_amount / sl_distance          # base-asset units controlled
-            margin_amount = size * fill_price / config.leverage
+            margin_amount = margin_for(size, fill_price, risk_amount, config)
             pnl_per_price_unit = risk_amount / sl_distance   # == size
 
             if config.commission_type == COMMISSION_TYPE_PERCENTAGE:
@@ -619,7 +818,7 @@ def compute_position_params(
     if wallet < margin_amount + commission:
         return None
 
-    spread_paid = config.spread * pnl_per_price_unit
+    spread_paid = spread * pnl_per_price_unit
 
     tp_prices = build_tp_level_prices(
         sig.take_profit, fill_price, sl_distance, direction_factor, config
@@ -629,6 +828,79 @@ def compute_position_params(
         margin_amount, size, pnl_per_price_unit, risk_amount,
         commission, spread_paid, tp_prices, fill_price,
     )
+
+
+def margin_for(size: float, price: float, risk_amount: float, config: SimulateConfig) -> float:
+    """
+    The margin a position of *size* filled at *price* locks.
+
+    * exchange — ``size × price ÷ leverage``;
+    * MetaTrader with the venue's ``contract_size`` (v1.4.0) — ``lots × contract
+      size × price ÷ leverage``;
+    * MetaTrader on the fixed lot table — the money at risk (the simplified
+      MT5 margin of every release before).
+    """
+    if config.is_metatrader():
+        contract_size = getattr(config, "contract_size", None)
+        if contract_size is not None:
+            return size * contract_size * price / config.leverage
+        return risk_amount
+    return size * price / config.leverage
+
+
+def _contract_sizing(
+    sig,
+    config: SimulateConfig,
+    wallet: float,
+    sl_distance: float,
+    fill_price: float,
+    contract_size: float,
+) -> tuple[float, float, float, float, float] | None:
+    """
+    MetaTrader sizing from the venue's contract (v1.4.0): ``(lots,
+    pnl_per_price_unit, risk_amount, margin_amount, commission)``, or ``None``
+    when the size rounds to nothing or under the venue's minimum.
+
+    Lots = risk ÷ (stop distance × contract size), or ``fixed_lot``, each
+    scaled by ``sig.risk_multiplier`` and rounded down to ``volume_step``.  The
+    money at risk is what those lots lose at the stop: a stop-out is −1R.
+    """
+    if config.position_sizing == SIZING_FIXED_LOT:
+        lots = config.fixed_lot * sig.risk_multiplier
+    else:
+        if config.position_sizing == SIZING_RISK_PERCENT:
+            balance_ref = wallet if config.compound else config.initial_balance
+            wanted = balance_ref * config.risk_per_trade / 100.0 * sig.risk_multiplier
+        else:  # SIZING_FIXED_AMOUNT
+            wanted = config.fixed_amount * sig.risk_multiplier
+        if wanted <= 0:
+            return None
+        lots = wanted / (sl_distance * contract_size)
+
+    lots = _floor_to_step(lots, getattr(config, "volume_step", None))
+    volume_min = getattr(config, "volume_min", None)
+    if lots <= 0 or (volume_min is not None and lots < volume_min * (1.0 - 1e-9)):
+        return None
+
+    pnl_per_price_unit = lots * contract_size
+    risk_amount = pnl_per_price_unit * sl_distance
+    margin_amount = margin_for(lots, fill_price, risk_amount, config)
+
+    if config.commission_type == COMMISSION_TYPE_PER_LOT:
+        commission = lots * config.commission
+    elif config.commission_type == COMMISSION_TYPE_FIXED:
+        commission = config.commission
+    else:  # percentage: approximate on risk amount, as the lot table does
+        commission = risk_amount * config.commission * 2.0
+    return lots, pnl_per_price_unit, risk_amount, margin_amount, commission
+
+
+def _floor_to_step(value: float, step: float | None) -> float:
+    """*value* rounded down to a multiple of *step* (``None`` — unchanged).
+    A hair of tolerance keeps 0.29 / 0.01 = 28.999… at 29 steps."""
+    if step is None:
+        return value
+    return round(math.floor(value / step + 1e-9) * step, 10)
 
 
 def can_open_position(
