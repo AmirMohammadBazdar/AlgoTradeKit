@@ -1855,8 +1855,10 @@ class TestRunLiveLifecycleAndLog:
         ]
         plan = {_p_ts(10): [{"entry": 100.0, "sl": 95.0}]}
         broker = _PaperBroker(seed, live_rows=live)
-        cfg = _paper_cfg(tp_mode=TP_MODE_NONE, sl_mode="trailing",
-                         trailing_sl_percent=1.0)
+        # 1.3.0's rule (v1.4.0): MetaTrader's walks candle 12's low before its high
+        cfg = _paper_cfg(
+            tp_mode=TP_MODE_NONE, sl_mode="trailing", trailing_sl_percent=1.0, rules="classic"
+        )
         report = run_live(strategy=_PaperPlanStrategy(plan), broker=broker,
                           config=cfg)
         out = capsys.readouterr().out
@@ -4454,8 +4456,10 @@ class TestLadderFillsFutures:
     def test_sl_history_and_slice_parity_with_stepper(self):
         """: multi-RR SL modification sequences equal simulate's sl_history —
         full-precision asdict equality of every slice between a hand-driven
-        SimulationStepper and the live engine over the same candles."""
-        engine, broker, _ = _x_engine(config=_l_cfg())
+        SimulationStepper and the live engine over the same candles.  1.3.0's
+        rule (v1.4.0): under MetaTrader's the simulator's walk stops at a fill the
+        live engine learns of after the candle (tests/test_simulate_rules.py)."""
+        engine, broker, _ = _x_engine(config=_l_cfg(rules="classic"))
         sig = _x_sig()                        # long 100 / SL 95 @ candle 0
         candles = [
             {"timestamp": _X0, "open": 99.5, "high": 100.5, "low": 99.0, "close": 100.0},
@@ -4494,8 +4498,11 @@ class TestLadderFillsFutures:
 
     def test_fraction_less_parity_with_stepper(self):
         """fractions=None: intermediate levels advance-only (feed-detected),
-        final level = full venue-native close — one trade, sim-identical."""
-        engine, broker, events = _x_engine(config=_l_cfg(tp_level_close_fractions=None))
+        final level = full venue-native close — one trade, sim-identical.  1.3.0's
+        rule (v1.4.0), as the test above."""
+        engine, broker, events = _x_engine(
+            config=_l_cfg(tp_level_close_fractions=None, rules="classic")
+        )
         sig = _x_sig()
         candles = [
             {"timestamp": _X0, "open": 99.5, "high": 100.5, "low": 99.0, "close": 100.0},
