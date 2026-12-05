@@ -10,6 +10,12 @@ v1.1.0 note — on the report's balance chart, **click** a trade dot. The detail
 box pins open, so its "Open on Candle Chart" button can actually be pressed;
 before 1.1.0 the box followed the pointer and closed before you reached it.
 Click anywhere outside, or press Esc, to close it.
+
+v1.4.0 note — the backtest fills and closes trades as MetaTrader does: a buy at
+the ask and out at the bid, a sell at the bid and out at the ask, each candle
+walked open → low → high → close (or the high first when it closed down).
+``SimulateConfig(rules="classic")`` gives 1.3.0's results. The script runs the
+same signals both ways and prints a line for each; the tabs show MetaTrader's.
 """
 from __future__ import annotations
 
@@ -37,15 +43,24 @@ result = strategy.run({"15m": candles})
 print(f"  {len(result.signals)} signals")
 
 # ── Simulation ────────────────────────────────────────────────────────
-config = SimulateConfig(
+settings = dict(
     initial_balance=10_000,
     symbol="BTCUSDT",
     primary_timeframe="15m",  # must match the strategy's
     leverage=10,
+    spread=2.0,  # the chart's prices are bids; the ask is 2.0 above them
     position_sizing="risk_percent",
     risk_per_trade=1.0,
     tp_mode="fixed_rr",
     tp_rr=2.0,
+)
+
+# 1.3.0's rules, for comparison: no tabs
+classic = Simulate(SimulateConfig(**settings, rules="classic")).run(result)
+
+# MetaTrader's rules, the default (rules="metatrader")
+config = SimulateConfig(
+    **settings,
     show_chart=True,          # candle chart with the trades drawn on it
     report_mode="webpage",    # report page, linked to that chart
     chart_indicators=[        # computed in Python, shown in the chart's legend
@@ -56,7 +71,10 @@ config = SimulateConfig(
 
 report = Simulate(config).run(result)
 
-print(f"\n  {report.total_trades} trades · "
-      f"win rate {report.win_rate:.1f}% · "
-      f"net {report.total_pnl:+.2f} ({report.total_pnl_percent:+.2f}%)")
+for name, run in (("metatrader", report), ("classic", classic)):
+    print(
+        f"\n  {name:<10} {run.total_trades} trades · "
+        f"win rate {run.win_rate:.1f}% · "
+        f"net {run.total_pnl:+.2f} ({run.total_pnl_percent:+.2f}%)"
+    )
 print("\n  Two tabs should be open. Ctrl+C when you are done looking.")
