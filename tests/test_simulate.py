@@ -776,7 +776,9 @@ class TestEngineMultiRRPartialClose:
     tests, for direct comparability.
     """
 
-    def _cfg(self, fractions, levels=None, commission=0.0, commission_type="fixed"):
+    def _cfg(
+        self, fractions, levels=None, commission=0.0, commission_type="fixed", rules="metatrader"
+    ):
         return SimulateConfig(
             initial_balance=10_000,
             leverage=1,
@@ -788,6 +790,7 @@ class TestEngineMultiRRPartialClose:
             tp_level_close_fractions=fractions,
             sl_mode="signal",
             primary_timeframe="1h",
+            rules=rules,
         )
 
     def _signal(self, df):
@@ -910,8 +913,9 @@ class TestEngineMultiRRPartialClose:
         the level itself); the second is caught by the body-check
         fallthrough and fills at its exact level price — this mirrors
         exactly how a non-partial multi_rr gap-then-body sequence already
-        behaved pre-v0.7.3."""
-        cfg = self._cfg(fractions=[0.5, 0.5], levels=[1.0, 2.0])
+        behaved pre-v0.7.3.  1.3.0's rule (v1.4.0): under MetaTrader's rules both
+        levels fill at the open (tests/test_simulate_rules.py)."""
+        cfg = self._cfg(fractions=[0.5, 0.5], levels=[1.0, 2.0], rules="classic")
         # Candle 1: small move. Candle 2: opens at 112 — past both
         # TP1 (105) and TP2 (110) in one gap.
         df = pd.DataFrame({
