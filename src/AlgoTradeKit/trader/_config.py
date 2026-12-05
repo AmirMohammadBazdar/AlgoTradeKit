@@ -41,6 +41,7 @@ from ..simulate import (
     EXCHANGE_TYPE_METATRADER,
     REPORT_MODE_NONE,
     REPORT_MODE_WEBPAGE,
+    RULES_METATRADER,
     SIZING_RISK_PERCENT,
     SL_MODE_SIGNAL,
     TP_MODE_SIGNAL,
@@ -169,6 +170,17 @@ class TraderConfig:
     force_close_on_exit_signal : bool
         Mirrors ``SimulateConfig``: strategy ``ExitSignal`` → market close of
         the open position(s).
+    rules : str
+        Mirrors ``SimulateConfig`` (v1.4.0): ``"metatrader"`` (default) — a buy
+        fills at the ask and a sell at the bid, a sell's stop, targets,
+        break-even and trail are measured at the ask, and the paper trading of
+        ``run_live`` walks each candle along MetaTrader's path; ``"classic"`` —
+        1.3.0's rules, to the cent.  Live stops and targets stay on the venue.
+    contract_size / volume_min / volume_step : float | None
+        Mirror ``SimulateConfig`` (v1.4.0): the venue's contract and lot step.
+        With a MetaTrader broker and ``contract_size``, lots, profit and margin
+        come from them instead of the fixed lot table.  ``None`` (default) —
+        the table.
     max_long_positions / max_short_positions / max_positions : int
         Position limits — mirror ``SimulateConfig``; counted against live
         open positions for the pair.
@@ -372,6 +384,15 @@ class TraderConfig:
     close_on_daily_loss: bool = False
 
     # ------------------------------------------------------------------
+    # Rules and the venue's contract (v1.4.0) — mirrors SimulateConfig;
+    # after every older field, so positional arguments keep their meaning
+    # ------------------------------------------------------------------
+    rules: str = RULES_METATRADER
+    contract_size: float | None = None
+    volume_min: float | None = None
+    volume_step: float | None = None
+
+    # ------------------------------------------------------------------
     # Validation
     # ------------------------------------------------------------------
 
@@ -544,6 +565,10 @@ class TraderConfig:
             "risk_free_at_rr": self.risk_free_at_rr,
             "force_close_on_exit_signal": self.force_close_on_exit_signal,
             "chart_indicators": self.chart_indicators,
+            "rules": self.rules,
+            "contract_size": self.contract_size,
+            "volume_min": self.volume_min,
+            "volume_step": self.volume_step,
         }
         if self.spread is not None:
             kwargs["spread"] = self.spread
@@ -626,6 +651,10 @@ class TraderConfig:
             risk_free_enabled=self.risk_free_enabled,
             risk_free_at_rr=self.risk_free_at_rr,
             force_close_on_exit_signal=self.force_close_on_exit_signal,
+            rules=self.rules,
+            contract_size=self.contract_size,
+            volume_min=self.volume_min,
+            volume_step=self.volume_step,
             primary_timeframe=primary_timeframe,
             show_chart=self.display,
             report_mode=REPORT_MODE_WEBPAGE if self.display else REPORT_MODE_NONE,
