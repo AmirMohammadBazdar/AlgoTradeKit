@@ -10,7 +10,8 @@ Method groups
 -------------
 * **Market data** (public, no credentials): ``fetch_candles``, ``get_ticker``,
   ``server_time``, ``clock_offset_ms``, ``get_trading_costs``,
-  ``stream_candles``, ``stream_ticker``.
+  ``stream_candles``, ``stream_ticker``; ``list_symbols``, ``symbol_info`` and
+  ``fetch_ticks`` (v1.4.0).
 * **Account** (private): ``get_balance``, ``get_account_info``.
 * **Trading** (private): ``create_order`` (+ ``create_market_order`` /
   ``create_limit_order``), ``cancel_order``, ``cancel_all``, ``open_orders``,
@@ -21,6 +22,7 @@ raise :class:`AuthenticationError` when no credentials were supplied.
 """
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import Callable
 from statistics import median
@@ -40,6 +42,7 @@ from ._types import (
     Order,
     OrderResult,
     Position,
+    SymbolInfo,
     Ticker,
     TradingCosts,
 )
@@ -192,6 +195,32 @@ class BaseBroker(ABC):
             raw={"source": "default", "note": f"{self.name} reports no trading costs."}
         )
 
+    def list_symbols(self, group: str = "*") -> list[str]:
+        """
+        The venue's symbol names (v1.4.0), filtered by *group* in MetaTrader's
+        own syntax: conditions separated by commas and applied in order, ``*``
+        for any text, ``!`` to leave out (``"*USDT,!*UP*"``) — see
+        :func:`match_symbols`.  Connectors that cannot list raise
+        :class:`NotSupportedError`.
+        """
+        raise NotSupportedError(f"{self.name} cannot list its symbols.")
+
+    def symbol_info(self, symbol: str) -> SymbolInfo:
+        """*symbol*'s specification — digits, tick size, contract size, volumes,
+        currencies (v1.4.0).  Connectors that have none raise
+        :class:`NotSupportedError`."""
+        raise NotSupportedError(f"{self.name} gives no symbol specification.")
+
+    def fetch_ticks(self, symbol: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+        """
+        Every tick of *symbol* over ``[start_ms, end_ms]`` (both inclusive, ms as
+        the venue stamps them) as ``{"time", "bid", "ask"}`` dicts, oldest first
+        (v1.4.0).  Only a venue that keeps tick history has them (MetaTrader);
+        the others raise ``NotImplementedError``: ticks can then be made from
+        candles (``data.ticks_from_candles``).
+        """
+        raise NotImplementedError(f"{self.name} has no tick history: use ticks made from candles")
+
     def stream_candles(
         self,
         symbol: str,
@@ -316,6 +345,32 @@ class BaseBroker(ABC):
     def __repr__(self) -> str:
         auth = "auth" if self._authenticated else "public"
         return f"<{self.__class__.__name__} name={self.name!r} {auth}>"
+
+
+# ======================================================================
+# Symbol patterns — MetaTrader's syntax, for every venue (v1.4.0)
+# ======================================================================
+
+
+def match_symbols(names: list[str], group: str = "*") -> list[str]:
+    """
+    The names *group* selects, in their own order, read as MetaTrader reads
+    ``symbols_get(group)``: conditions separated by commas, applied in order;
+    ``*`` matches any text and is the only wildcard; a condition that starts
+    with ``!`` takes out what it matches.  ``"*USDT,!*UP*"``: every name ending
+    in USDT except those holding UP.  Case is ignored.
+    """
+    chosen: set[str] = set()
+    for condition in (group or "*").split(","):
+        condition = condition.strip()
+        if not condition:
+            continue
+        leave_out = condition.startswith("!")
+        mask = condition[1:] if leave_out else condition
+        pattern = re.compile(".*".join(re.escape(part) for part in mask.split("*")), re.IGNORECASE)
+        hits = {name for name in names if pattern.fullmatch(name)}
+        chosen = chosen - hits if leave_out else chosen | hits
+    return [name for name in names if name in chosen]
 
 
 # ======================================================================
