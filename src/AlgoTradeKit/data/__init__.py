@@ -1,3 +1,5 @@
+from ._download import candles_between
+from ._ticks import TickData, ticks_between, ticks_from_candles
 from .collector import Collector
 from .converter import (
     Converter,
@@ -20,6 +22,11 @@ __all__ = [
     "detect_timeframe",
     "validate_conversion",
     "can_convert",
+    # Downloads by time, symbols' ticks (v1.4.0)
+    "candles_between",
+    "ticks_between",
+    "ticks_from_candles",
+    "TickData",
     "Normalizer",
     "get_source",
     "BaseSource",
