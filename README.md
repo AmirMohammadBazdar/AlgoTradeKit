@@ -27,6 +27,7 @@ python examples/07_price_alerts.py             # price alerts to Telegram (same)
 python examples/08_telegram_commands.py        # /status, /positions, /stop from Telegram (same)
 python examples/09_other_backends.py           # Discord, e-mail, a webhook (their own variables)
 python examples/10_chart_edits.py              # edits on the chart reach a paper strategy
+python examples/11_symbols_and_ticks.py        # a venue's symbols, candles by time, ticks
 ```
 
 > **v1.3.1** — prices in each symbol's own decimals, the pointer's price on the
