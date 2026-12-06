@@ -1,8 +1,8 @@
 from __future__ import annotations
-from datetime import datetime, timezone
 from typing import Any
 import os
 
+from ._download import iter_by_time
 from ._utils import (
     TIMEFRAME_LABELS,
     normalize_timeframe,
@@ -274,25 +274,15 @@ class Collector:
             if tf_ms else 50
         )
  
-        # ---- Fetch (the source handles pagination internally) ---------
-        # We monkey-patch a lightweight progress callback by fetching
-        # in smaller windows and printing progress ourselves.
- 
+        # ---- Fetch by time (v1.4.0) -----------------------------------
+        # Every window of time is asked for, whatever the one before it
+        # brought back: a weekend or a halt inside a window used to end the
+        # download here.  MetaTrader goes seven days at a time, 0.2 s apart.
+
         all_candles: list[dict[str, Any]] = []
-        cursor = start_ms
-        BATCH  = 1000  # Binance max per request
- 
-        while cursor <= end_ms:
-            batch_end = end_ms
- 
-            # --- Estimate batch end time ---------------------
-            if tf_ms:
-                batch_end_candidate = cursor + BATCH * tf_ms - 1
-                batch_end = min(batch_end_candidate, end_ms)
- 
-            chunk = source.fetch_candles(self._symbol, tf, cursor, batch_end)
+        for chunk, _window_end in iter_by_time(source, self._symbol, tf, start_ms, end_ms):
             all_candles.extend(chunk)
- 
+
             # ---- Progress bar --------------------------------
             fetched_so_far = len(all_candles)
             pct = min(fetched_so_far / estimated, 1.0)
@@ -302,26 +292,7 @@ class Collector:
                 end="",
                 flush=True,
             )
- 
-            if not chunk or len(chunk) < BATCH:
-                break
- 
-            # Advance cursor
-            if tf_ms:
-                cursor = chunk[-1]["timestamp"] + tf_ms
-            else:
-                # Monthly: use last candle ts + 1 month
-                last_ts = chunk[-1]["timestamp"]
-                dt = ms_to_dt(last_ts)
-                m, y = dt.month, dt.year
-                if m == 12:
-                    y += 1; m = 1
-                else:
-                    m += 1
-                cursor = int(
-                    datetime(y, m, 1, tzinfo=timezone.utc).timestamp() * 1000
-                )
- 
+
         # Finish the progress line
         final = len(all_candles)
         bar   = _bar(1.0)
