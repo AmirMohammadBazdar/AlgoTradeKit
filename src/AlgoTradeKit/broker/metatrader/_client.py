@@ -36,6 +36,7 @@ from .._types import (
     Order,
     OrderResult,
     Position,
+    SymbolInfo,
     Ticker,
     TradingCosts,
 )
@@ -136,6 +137,7 @@ class MetaTraderBroker(BaseBroker):
         self._server = server
         self._login = login
         self._account_currency = ""
+        self._trade_server = ""
         self._authenticated = False
 
         # The trade server's clock (v1.3.0), read from the newest tick of the
@@ -180,6 +182,7 @@ class MetaTraderBroker(BaseBroker):
             info = self._transport.call("account_info")
             self._authenticated = int(info.get("login", 0)) > 0
             self._account_currency = info.get("currency", "")
+            self._trade_server = str(info.get("server") or "")
         except ConnectionFailed:
             raise
         except BrokerError:
@@ -187,6 +190,14 @@ class MetaTraderBroker(BaseBroker):
 
     def _call(self, method: str, *args: Any, **kwargs: Any) -> Any:
         return self._transport.call(method, *args, **kwargs)
+
+    @property
+    def trade_server(self) -> str:
+        """The trade server the terminal is logged in to (``"Alpari-MT5-Demo"``),
+        read with the account when the broker connects; ``""`` when the terminal
+        has no account or the broker was made with ``connect=False`` (v1.4.0).
+        Two accounts' candles never share a cache folder because of it."""
+        return self._trade_server
 
     def _note(self, symbol: str) -> None:
         """Remember *symbol*: the clock reads its ticks (v1.3.0)."""
@@ -211,12 +222,66 @@ class MetaTraderBroker(BaseBroker):
 
     def list_symbols(self, group: str = "*") -> list[str]:
         """
-        Available symbol names on the account (MetaTrader-specific helper).
+        Available symbol names on the account.
 
         Pass a filter to narrow it down, e.g. ``"*BTC*"`` or ``"*EUR*"`` — handy
-        when you don't know the broker's exact symbol spelling.
+        when you don't know the broker's exact symbol spelling.  The terminal
+        reads it (``symbols_get``); the other venues read it the same way
+        (:func:`AlgoTradeKit.broker.base.match_symbols`).
         """
         return self._call("symbols", group)
+
+    def symbol_info(self, symbol: str) -> SymbolInfo:
+        """
+        *symbol*'s specification from the terminal's ``symbol_info`` (v1.4.0):
+        ``group`` is its path (``Forex\\Fx Majors\\EURUSD``), ``tick_size`` its
+        ``trade_tick_size`` (its ``point`` when that is 0), volumes in lots.  An
+        unknown symbol raises, as the terminal answers.
+        """
+        info = self._call("symbol_info", symbol)
+        point = float(info.get("point") or 0.0)
+        return SymbolInfo(
+            symbol=str(info.get("name") or symbol),
+            description=str(info.get("description") or ""),
+            group=str(info.get("path") or ""),
+            digits=int(info.get("digits") or 0),
+            tick_size=float(info.get("trade_tick_size") or 0.0) or point,
+            contract_size=float(info.get("trade_contract_size") or 0.0),
+            volume_min=float(info.get("volume_min") or 0.0),
+            volume_step=float(info.get("volume_step") or 0.0),
+            volume_max=float(info.get("volume_max") or 0.0),
+            base_currency=str(info.get("currency_base") or ""),
+            profit_currency=str(info.get("currency_profit") or ""),
+            raw=info,
+        )
+
+    def fetch_ticks(self, symbol: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+        """
+        Every tick over ``[start_ms, end_ms]`` from the terminal's tick history
+        (v1.4.0; the bridge call ``ticks_range``): ``{"time", "bid", "ask"}``,
+        times in ms as the trade server stamps them, oldest first.
+
+        The terminal downloads the history it lacks first — from the requested
+        day up to what it already holds — so an early date can keep one call
+        busy for minutes; ``data.ticks_between`` asks a month at a time.  A
+        bridge started before 1.4.0 has no such call: it raises
+        :class:`NotSupportedError` saying what to copy.
+        """
+        self._note(symbol)
+        try:
+            rows = self._call("ticks_range", symbol, int(start_ms), int(end_ms))
+        except BrokerError as exc:
+            if "ticks_range" in str(exc) and "AttributeError" in str(exc):
+                host = getattr(self._transport, "host", "?")
+                where = f"{host}:{getattr(self._transport, 'port', '?')}"
+                raise NotSupportedError(
+                    f"The MetaTrader bridge at {where} has no tick call (ticks_range): "
+                    "copy the new bridge_server.py and _ops.py beside it "
+                    "(MT5_WINE_SETUP.md Part E) and restart it (Part G), or use ticks "
+                    "made from candles."
+                ) from exc
+            raise
+        return [{"time": int(t), "bid": float(b), "ask": float(a)} for t, b, a in rows]
 
     @staticmethod
     def _ticker_from_payload(symbol: str, t: dict) -> Ticker:
