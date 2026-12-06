@@ -105,6 +105,32 @@ class MT5Ops:
             raise RuntimeError(f"copy_rates_from_pos failed: {self.mt5.last_error()}")
         return [self._candle(r, timeframe) for r in rates]
 
+    def ticks_range(self, symbol, start_ms, end_ms) -> list:
+        """
+        Every tick of *symbol* stamped from *start_ms* to *end_ms* (both
+        inclusive, milliseconds in the trade server's clock, as its candles are)
+        as ``[time_msc, bid, ask]`` rows, oldest first (v1.4.0).
+
+        ``copy_ticks_range`` counts whole seconds, so the terminal is asked for
+        the seconds around the range and the rows are cut to the milliseconds
+        asked for.
+        """
+        from datetime import datetime, timezone
+
+        self._ensure_symbol(symbol)
+        start_ms, end_ms = int(start_ms), int(end_ms)
+        frm = datetime.fromtimestamp(start_ms // 1000, tz=timezone.utc)
+        to = datetime.fromtimestamp(end_ms // 1000 + 1, tz=timezone.utc)
+        ticks = self.mt5.copy_ticks_range(symbol, frm, to, self.mt5.COPY_TICKS_ALL)
+        if ticks is None:
+            raise RuntimeError(f"copy_ticks_range failed: {self.mt5.last_error()}")
+        rows = []
+        for t in ticks:
+            ms = int(t["time_msc"])
+            if start_ms <= ms <= end_ms:
+                rows.append([ms, float(t["bid"]), float(t["ask"])])
+        return rows
+
     def tick(self, symbol) -> dict:
         self._ensure_symbol(symbol)
         t = self.mt5.symbol_info_tick(symbol)
