@@ -6,7 +6,10 @@ the rest of AlgoTradeKit treats Binance exactly like any other venue.
 """
 from __future__ import annotations
 
+import threading
+import time
 from collections.abc import Callable
+from decimal import Decimal
 from typing import Any
 
 from ..._errors import BrokerError, ConnectionFailed, NotSupportedError, OrderError
@@ -39,10 +42,11 @@ from ..._types import (
     Order,
     OrderResult,
     Position,
+    SymbolInfo,
     Ticker,
     TradingCosts,
 )
-from ...base import BaseBroker
+from ...base import BaseBroker, match_symbols
 from ._endpoints import INTERVAL_MAP, MAX_KLINES_PER_REQUEST, resolve_endpoints
 from ._rest import BinanceREST
 from ._ws import UserDataStream, stream_book_ticker, stream_kline
@@ -79,6 +83,19 @@ _TYPE_FROM_BINANCE = {
 # Standard VIP-0 taker fee per market — the get_trading_costs() fallback when
 # the account commission endpoint is unavailable (unauthenticated / rejected).
 _STANDARD_TAKER_FEE = {MARKET_SPOT: 0.001, MARKET_FUTURES: 0.0005}
+
+# exchangeInfo (every symbol's filters) is read again after this long (v1.4.0).
+_EXCHANGE_INFO_TTL_S = 3600.0
+_clock = time.monotonic  # tests replace it
+
+# Spot's 1-second candles (v1.4.0): a page holds 1,000 of them.
+_SECOND_PAGE_MS = 1_000 * 1_000
+
+
+def _decimals(step: str) -> int:
+    """How many decimals a step written by Binance has: "0.01000000" → 2."""
+    exponent = Decimal(str(step)).normalize().as_tuple().exponent
+    return max(-int(exponent), 0)
 
 
 def _num(x: float) -> str:
@@ -120,6 +137,9 @@ class BinanceBroker(BaseBroker):
         self._rest = BinanceREST(self._ep, api_key, api_secret, recv_window)
         self._authenticated = self._rest.has_credentials
         self._user_stream: UserDataStream | None = None
+        # exchangeInfo, read at most once an hour: (read at, {symbol: entry})
+        self._symbols: tuple[float, dict[str, dict]] | None = None
+        self._symbols_lock = threading.Lock()
 
     # ==================================================================
     # Market data (public)
@@ -167,6 +187,90 @@ class BinanceBroker(BaseBroker):
             "taker_buy_base":  float(k[9]),
             "taker_buy_quote": float(k[10]),
         }
+
+    def _second_candles(self, symbol: str, start_ms: int, end_ms: int) -> list[dict[str, Any]]:
+        """
+        Spot's 1-second candles over ``[start_ms, end_ms]`` (v1.4.0) — the
+        finest history Binance serves, which ``data.ticks_between`` makes into
+        ticks.  Private: ``1s`` is not one of the library's timeframes.  Pages
+        of 1,000 seconds, each the next 1,000 seconds whatever came back.
+        Futures has none.
+        """
+        if self.market != MARKET_SPOT:
+            raise NotSupportedError(f"{self.name} has no 1-second candles.")
+        symbol = symbol.upper()
+        out: list[dict[str, Any]] = []
+        cursor = int(start_ms) // 1000 * 1000
+        while cursor <= end_ms:
+            page_end = min(cursor + _SECOND_PAGE_MS - 1, int(end_ms))
+            raw = self._rest.fetch_klines(symbol, "1s", cursor, page_end, 1000)
+            out.extend(self._parse_kline(k) for k in raw)
+            cursor = page_end + 1
+        return out
+
+    # ---- symbols (v1.4.0) ----
+
+    def _exchange_info(self) -> dict[str, dict]:
+        """Every trading symbol's ``exchangeInfo`` entry, by name, read at most
+        once an hour.  Spot asks for trading symbols only (6 MB instead of 18)."""
+        with self._symbols_lock:
+            cached = self._symbols
+            if cached is not None and _clock() - cached[0] < _EXCHANGE_INFO_TTL_S:
+                return cached[1]
+            if self.market == MARKET_SPOT:
+                try:
+                    info = self._rest.public(
+                        "GET", self._ep.exchange_info, {"symbolStatus": "TRADING"}
+                    )
+                except OrderError:  # a venue that does not know the filter
+                    info = self._rest.public("GET", self._ep.exchange_info, {})
+            else:
+                info = self._rest.public("GET", self._ep.exchange_info, {})
+            symbols = {
+                entry["symbol"]: entry
+                for entry in info.get("symbols", ())
+                if entry.get("status") == "TRADING"
+            }
+            self._symbols = (_clock(), symbols)
+            return symbols
+
+    def list_symbols(self, group: str = "*") -> list[str]:
+        """Trading symbols, sorted by name, filtered by *group* in MetaTrader's
+        syntax (:func:`AlgoTradeKit.broker.base.match_symbols`): ``"*USDT"``,
+        ``"BTC*,ETH*"``, ``"*USDT,!*UP*"``."""
+        return match_symbols(sorted(self._exchange_info()), group)
+
+    def symbol_info(self, symbol: str) -> SymbolInfo:
+        """
+        *symbol*'s specification from ``exchangeInfo``: ``tick_size`` from its
+        price filter, ``digits`` that step's decimals (0.01 → 2), volumes from
+        its lot size in the base asset, ``contract_size`` 1, the quote asset as
+        ``group`` and as the profit currency.  A symbol that does not trade here
+        raises :class:`BrokerError`.
+        """
+        name = symbol.upper().strip()
+        entry = self._exchange_info().get(name)
+        if entry is None:
+            raise BrokerError(f"{self.name} has no symbol '{name}'")
+        filters = {f.get("filterType"): f for f in entry.get("filters", ())}
+        price = filters.get("PRICE_FILTER", {})
+        lot = filters.get("LOT_SIZE", {})
+        tick = str(price.get("tickSize") or "0")
+        base, quote = str(entry.get("baseAsset", "")), str(entry.get("quoteAsset", ""))
+        return SymbolInfo(
+            symbol=name,
+            description=f"{base}/{quote}",
+            group=quote,
+            digits=_decimals(tick),
+            tick_size=float(tick),
+            contract_size=1.0,
+            volume_min=float(lot.get("minQty") or 0.0),
+            volume_step=float(lot.get("stepSize") or 0.0),
+            volume_max=float(lot.get("maxQty") or 0.0),
+            base_currency=base,
+            profit_currency=quote,
+            raw=entry,
+        )
 
     def get_ticker(self, symbol: str) -> Ticker:
         symbol = symbol.upper()
