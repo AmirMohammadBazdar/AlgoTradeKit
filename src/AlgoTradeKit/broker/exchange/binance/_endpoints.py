@@ -56,6 +56,11 @@ class Endpoints:
         return f"{self.rest_base}{self._api}/klines"
 
     @property
+    def exchange_info(self) -> str:
+        # Every symbol's filters: tick size, lot size (v1.4.0)
+        return f"{self.rest_base}{self._api}/exchangeInfo"
+
+    @property
     def ticker_price(self) -> str:
         return f"{self.rest_base}{self._api}/ticker/price"
 
