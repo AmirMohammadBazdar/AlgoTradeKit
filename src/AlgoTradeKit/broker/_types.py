@@ -123,6 +123,35 @@ class TradingCosts:
 
 
 @dataclass(frozen=True)
+class SymbolInfo:
+    """
+    One symbol's specification on its venue (v1.4.0), from
+    :meth:`BaseBroker.symbol_info`.
+
+    ``digits`` is how many decimals a price has, ``tick_size`` the smallest step
+    a price moves by.  ``contract_size`` is the units one lot holds (MetaTrader:
+    XAUUSD 100, EURUSD 100,000); on an exchange a volume is the asset's own
+    quantity, so it is 1.  Volumes are in lots (MetaTrader) or in the base asset
+    (Binance).  ``group`` is MetaTrader's path (``Metals\\Spot Metals\\XAUUSD``)
+    or Binance's quote asset; ``profit_currency`` is the currency a trade's
+    profit is counted in.  ``raw`` keeps the venue's own payload.
+    """
+
+    symbol: str
+    description: str
+    group: str
+    digits: int
+    tick_size: float
+    contract_size: float
+    volume_min: float
+    volume_step: float
+    volume_max: float
+    base_currency: str
+    profit_currency: str
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+
+@dataclass(frozen=True)
 class Order:
     """A working / historical order (unified across venues)."""
     order_id: str
