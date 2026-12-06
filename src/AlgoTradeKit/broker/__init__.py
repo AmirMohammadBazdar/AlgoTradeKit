@@ -66,6 +66,7 @@ from ._types import (
     Order,
     OrderResult,
     Position,
+    SymbolInfo,
     Ticker,
     TradingCosts,
 )
@@ -150,6 +151,7 @@ __all__ = [
     # types
     "Balance", "AccountInfo", "Ticker", "Order", "OrderResult", "Position",
     "TradingCosts",
+    "SymbolInfo",
     # errors
     "BrokerError", "AuthenticationError", "NotSupportedError", "OrderError",
     "ConnectionFailed",
