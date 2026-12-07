@@ -39,6 +39,23 @@ Batch config sweep::
     reports = run_batch(strategy, data, configs)
     best = max(reports, key=lambda r: r.total_pnl)
 
+Trading by hand on ticks (v1.4.0)::
+
+    from AlgoTradeKit.simulate import Order, Size, Target, SimulationStepper
+
+    stepper = SimulationStepper(SimulateConfig(
+        initial_balance=10_000, symbol="XAUUSD", exchange_type="metatrader",
+        leverage=100, contract_size=100, volume_min=0.01, volume_step=0.01,
+        commission_type="per_lot", commission=0.0,
+    ))
+    stepper.step({"timestamp": t0, "bid": 3899.01, "ask": 3899.31})
+    ticket = stepper.place(Order(
+        side="buy", kind="market", size=Size("lots", 0.20), stop_loss=3897.31,
+        targets=(Target(3901.31, 0.5), Target(3903.31)), stop_to_entry_after_tp1=True,
+    ), at_ms=t0)
+    for tick in ticks:                       # {"timestamp", "bid", "ask"}
+        stepper.step(tick)
+
 Multi-pair portfolio (shared wallet)::
 
     from AlgoTradeKit.simulate import run_multi
@@ -54,12 +71,16 @@ Classes
     SimulateConfig       — full simulation configuration (v0.7.0: show_chart, report_mode)
     Simulate             — single-pair backtesting engine
     SimulationStepper    — step-driven engine core: feed one closed candle at a
-                           time via step(), snapshot with build_report() (v1.0.0)
+                           time via step(), snapshot with build_report() (v1.0.0);
+                           ticks and hand orders: place / modify / close / cancel (v1.4.0)
     LiveSimulation       — live-simulation core (v1.0.0): seed from a broker,
                            step on live closed candles, rolling window, live
                            chart/report push — behind run_live and the Trader display
     SimulateReport       — complete statistical report
     ClosedTrade          — immutable record of one completed trade
+    Order, Size, Target  — a hand order, its size and its targets (v1.4.0)
+    OpenPosition, PendingOrder — the stepper's open positions and pending orders (v1.4.0)
+    OrderRefused         — an order, change or close the account refuses (v1.4.0)
     DrawdownPeriod       — one peak-to-trough drawdown event
     SessionStats         — per-Forex-session trade statistics
     WeekdayStats         — per-weekday trade statistics
@@ -75,6 +96,8 @@ String constants (for SimulateConfig fields)
     REPORT_MODE_*        (v0.7.0)
     EVENT_*              (v1.0.0 — LiveSimulation on_event dict types)
     RULES_METATRADER     RULES_CLASSIC   (v1.4.0 — SimulateConfig.rules)
+    ORDER_*  SIDE_*  SIZE_*  (v1.4.0 — hand orders)
+    CLOSE_REASON_HAND    CLOSE_REASON_HAND_PARTIAL   (v1.4.0 — closed by hand)
 """
 
 from ._config import (
@@ -110,9 +133,28 @@ from ._live import (
     EVENT_TP_LEVEL,
     LiveSimulation,
 )
+from ._orders import (
+    ORDER_LIMIT,
+    ORDER_MARKET,
+    ORDER_STOP,
+    SIDE_BUY,
+    SIDE_SELL,
+    SIZE_LOTS,
+    SIZE_RISK_MONEY,
+    SIZE_RISK_PERCENT,
+    SIZE_VALUE,
+    OpenPosition,
+    Order,
+    OrderRefused,
+    PendingOrder,
+    Size,
+    Target,
+)
 from ._position import (
     CLOSE_REASON_EOD,
     CLOSE_REASON_FC,
+    CLOSE_REASON_HAND,
+    CLOSE_REASON_HAND_PARTIAL,
     CLOSE_REASON_RF,
     CLOSE_REASON_SL,
     CLOSE_REASON_TP,
@@ -173,6 +215,24 @@ __all__ = [
     "CLOSE_REASON_RF",
     "CLOSE_REASON_FC",
     "CLOSE_REASON_EOD",
+    "CLOSE_REASON_HAND",
+    "CLOSE_REASON_HAND_PARTIAL",
+    # Hand orders (v1.4.0)
+    "Order",
+    "Size",
+    "Target",
+    "OrderRefused",
+    "OpenPosition",
+    "PendingOrder",
+    "ORDER_MARKET",
+    "ORDER_LIMIT",
+    "ORDER_STOP",
+    "SIDE_BUY",
+    "SIDE_SELL",
+    "SIZE_LOTS",
+    "SIZE_RISK_PERCENT",
+    "SIZE_RISK_MONEY",
+    "SIZE_VALUE",
     # Report
     "SimulateReport",
     "DrawdownPeriod",
