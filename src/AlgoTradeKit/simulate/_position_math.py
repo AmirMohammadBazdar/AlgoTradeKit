@@ -14,6 +14,9 @@ the exact same maths:
 * ``trader`` (v1.0.0) — the live trader sizes real orders and moves
   venue-native SL values with these same functions, so live behaviour
   matches the backtest by construction.
+* Hand orders (v1.4.0) — ``SimulationStepper.place`` sizes, checks and fills
+  a person's orders with the functions of the last section, and a hand
+  position closes through the same ``check_close``.
 
 Design contract
 ---------------
@@ -60,6 +63,17 @@ from ._config import (
     SimulateConfig,
 )
 from ._lot import calculate_mt5_lot, get_mt5_pip_info, round_lot
+from ._orders import (
+    ORDER_LIMIT,
+    ORDER_MARKET,
+    SIDE_BUY,
+    SIZE_LOTS,
+    SIZE_RISK_PERCENT,
+    SIZE_VALUE,
+    OrderRefused,
+    Size,
+    Target,
+)
 from ._position import (
     CLOSE_REASON_RF,
     CLOSE_REASON_SL,
@@ -109,7 +123,17 @@ def sl_reason(pos: _InternalPosition) -> str:
       (``last_rr_hit > 0``) or the standalone risk-free break-even was
       activated (``risk_free_triggered``).
     * ``"sl"`` — plain stop-loss hit with no prior TP advancement.
+
+    A hand position (v1.4.0) moves its stop only by its rules or by hand: its
+    ``"rf"`` is a stop at the entry or further on, where it loses nothing.
     """
+    if pos.hand is not None:
+        stop = pos.stop_loss
+        if pos.direction == "long":
+            safe = stop is not None and stop >= pos.entry_price
+        else:
+            safe = stop is not None and stop <= pos.entry_price
+        return CLOSE_REASON_RF if safe else CLOSE_REASON_SL
     return CLOSE_REASON_RF if (pos.last_rr_hit > 0 or pos.risk_free_triggered) else CLOSE_REASON_SL
 
 
@@ -164,10 +188,21 @@ def advance_multi_rr(pos: _InternalPosition, timestamp: int) -> None:
     ``pos.next_tp`` is updated to the next price, or ``None`` when the final
     level was just hit (engine should close the position in that case).
 
+    A hand position (``pos.hand``, v1.4.0) moves its stop only by its own rules:
+    to the entry after TP1 when ``stop_to_entry_after_tp1``, to TP1 after TP2
+    when ``stop_to_tp1_after_tp2`` — and never back, past a stop already
+    further on.
+
     Also records the new SL state in ``pos.sl_history`` (v0.7.4).
     """
+    hand = pos.hand
+    if hand is not None:
+        if pos.last_rr_hit == 0 and hand.stop_to_entry_after_tp1:
+            _tighten_stop(pos, pos.entry_price)
+        elif pos.last_rr_hit == 1 and hand.stop_to_tp1_after_tp2:
+            _tighten_stop(pos, pos.tp_level_prices[0])
     # Move SL
-    if pos.last_rr_hit == 0:
+    elif pos.last_rr_hit == 0:
         pos.stop_loss = pos.entry_price      # break-even
     else:
         pos.stop_loss = pos.tp_level_prices[pos.last_rr_hit - 1]
@@ -186,6 +221,17 @@ def advance_multi_rr(pos: _InternalPosition, timestamp: int) -> None:
         "sl": pos.stop_loss,
         "next_tp": pos.next_tp,
     })
+
+
+def _tighten_stop(pos: _InternalPosition, level: float) -> None:
+    """Move *pos*'s stop to *level* if that is further on: up for a buy, down for a
+    sell (a hand position without a stop gets one)."""
+    stop = pos.stop_loss
+    if pos.direction == "long":
+        if stop is None or level > stop:
+            pos.stop_loss = level
+    elif stop is None or level < stop:
+        pos.stop_loss = level
 
 
 def update_trailing_sl(
@@ -225,11 +271,12 @@ def _trailing_level(pos: _InternalPosition, config: SimulateConfig) -> float | N
 
     trail_pct = config.trailing_sl_percent / 100.0
 
+    stop = pos.stop_loss  # None: a hand position without a stop (v1.4.0)
     if pos.direction == "long":
         new_sl = pos.peak_price * (1.0 - trail_pct)
-        return new_sl if new_sl > pos.stop_loss else None
+        return new_sl if stop is None or new_sl > stop else None
     new_sl = pos.peak_price * (1.0 + trail_pct)  # short
-    return new_sl if new_sl < pos.stop_loss else None
+    return new_sl if stop is None or new_sl < stop else None
 
 
 def _trail_in_candle(
@@ -269,10 +316,11 @@ def check_risk_free(
     Activate break-even SL when profit >= ``risk_free_at_rr × sl_distance``.
 
     Has no effect when the position's SL has already been moved (e.g. by
-    multi-RR TP advancement), or when ``risk_free_triggered`` is already set.
+    multi-RR TP advancement), or when ``risk_free_triggered`` is already set,
+    or on a hand position opened without a stop (no R to measure, v1.4.0).
     Called only when ``config.risk_free_enabled`` is True.
     """
-    if pos.risk_free_triggered:
+    if pos.risk_free_triggered or pos.initial_stop_loss is None:
         return
 
     threshold_move = config.risk_free_at_rr * pos.sl_distance
@@ -368,9 +416,10 @@ def _walk_candle(
         price = bid + shift
         at_open = point == 0
 
-        # 1. The stop
-        if (price <= pos.stop_loss) if is_long else (price >= pos.stop_loss):
-            fill = price if at_open else pos.stop_loss
+        # 1. The stop (a hand position may have none, v1.4.0)
+        stop = pos.stop_loss
+        if stop is not None and ((price <= stop) if is_long else (price >= stop)):
+            fill = price if at_open else stop
             pos.update_excursion(fill)
             events.append((fill, sl_reason(pos), remaining))
             return events
@@ -531,6 +580,8 @@ def make_closed_trade(
     slice_pnl_per_price_unit = pos.pnl_per_price_unit * frac
     gross_pnl = direction_factor * (exit_price - pos.entry_price) * slice_pnl_per_price_unit
     slice_commission = pos.open_commission * frac
+    if pos.hand is not None:  # a hand position's exit fee (v1.4.0): 0 unless a percentage
+        slice_commission += hand_exit_fee(pos, exit_price, closed_size)
     net_pnl = gross_pnl - slice_commission
     slice_risk_amount = pos.risk_amount * frac
     pnl_r = net_pnl / slice_risk_amount if slice_risk_amount > 0 else 0.0
@@ -630,6 +681,9 @@ def handle_tp_level_hit(
     ``apply_partial_close`` to ``pos`` once per returned event, in order,
     right after building that event's ``ClosedTrade``.
 
+    A hand position (``pos.hand``, v1.4.0) closes the lots its target was given
+    (``level_lots``), and its last target whatever is left.
+
     Returns
     -------
     tuple[bool, float]
@@ -638,6 +692,18 @@ def handle_tp_level_hit(
     """
     level_idx = pos.last_rr_hit
     is_last = level_idx + 1 >= len(pos.tp_level_prices)
+
+    if pos.hand is not None:
+        lots = None if is_last else pos.hand.level_lots[level_idx]
+        advance_multi_rr(pos, timestamp)
+        closed_size = remaining if lots is None else min(lots, remaining)
+        if closed_size <= 0.0:
+            return False, remaining
+        new_remaining = remaining - closed_size
+        fully_closed = new_remaining <= SIZE_EPSILON
+        reason = CLOSE_REASON_TP if fully_closed else CLOSE_REASON_TP_PARTIAL
+        events.append((price, reason, closed_size))
+        return fully_closed, new_remaining
 
     if config.tp_level_close_fractions is not None:
         frac = config.tp_level_close_fractions[level_idx]
@@ -921,3 +987,290 @@ def can_open_position(
         return False
 
     return True
+
+
+# ---------------------------------------------------------------------------
+# Hand orders (v1.4.0)
+# ---------------------------------------------------------------------------
+#
+# A person's orders, placed through ``SimulationStepper.place``: MetaTrader's
+# rules for where an order's prices may sit, its lots from a size, the lots each
+# target closes, the tick that fills it, and its commission.  Every refusal is an
+# ``OrderRefused`` whose text is shown to the person as it is.
+
+
+def hand_contract(config: SimulateConfig) -> float:
+    """
+    Units of the asset in one lot, for hand orders: the venue's ``contract_size``,
+    or 1 on an exchange that gave none (its lots are the asset's own quantity).
+    MetaTrader without it is refused: the fixed lot table sizes signals only.
+    """
+    contract = getattr(config, "contract_size", None)
+    if contract is not None:
+        return float(contract)
+    if config.is_metatrader():
+        raise OrderRefused(
+            "Hand orders need the venue's contract size: SimulateConfig(contract_size=…)."
+        )
+    return 1.0
+
+
+def _decimals(step: float) -> int:
+    text = f"{step:.10f}".rstrip("0")
+    return len(text.split(".")[1]) if "." in text else 0
+
+
+def lots_text(lots: float, step: float | None) -> str:
+    """*lots* in words: one decimal more than the lot step (0.004 at a step of 0.01),
+    trailing zeros dropped (0.15)."""
+    places = _decimals(step) + 1 if step else 8
+    text = f"{lots:.{places}f}".rstrip("0").rstrip(".")
+    return text or "0"
+
+
+def price_text(price: float, digits: int | None = None) -> str:
+    """A price in the symbol's *digits* (3900.30), or as typed when they are not
+    known (3900.3, 1.08347; float noise dropped)."""
+    if digits is not None:
+        return f"{price:.{int(digits)}f}"
+    return f"{price:.8f}".rstrip("0").rstrip(".")
+
+
+def money_text(value: float, currency: str | None) -> str:
+    """$2,345.00 in dollars (and when the currency is not known); 2,345.00 USDT,
+    2,345.00 JPY in any other currency."""
+    sign = "-" if value < 0 else ""
+    amount = f"{abs(value):,.2f}"
+    if currency in (None, "", "USD"):
+        return f"{sign}${amount}"
+    return f"{sign}{amount} {currency}"
+
+
+def check_volume(lots: float, config: SimulateConfig) -> None:
+    """Lots a person gives (an order's, a close's): at least ``volume_min``, a
+    multiple of ``volume_step``."""
+    step = getattr(config, "volume_step", None)
+    vmin = getattr(config, "volume_min", None)
+    if vmin is not None and lots < vmin * (1.0 - 1e-9):
+        raise OrderRefused(
+            f"{lots_text(lots, step)} lots is below the minimum {lots_text(vmin, step)}"
+        )
+    if step is not None and abs(lots / step - round(lots / step)) > 1e-6:
+        raise OrderRefused(
+            f"{lots_text(lots, step)} lots is not a multiple of the lot step "
+            f"{lots_text(step, step)}"
+        )
+    if lots <= 0:
+        raise OrderRefused("A size must be more than 0 lots.")
+
+
+def hand_lots(
+    size: Size,
+    entry: float,
+    stop_loss: float | None,
+    balance: float,
+    config: SimulateConfig,
+) -> float:
+    """
+    The lots of a hand order from its ``Size``, filled at *entry*.
+
+    * ``"lots"`` — as given: at least ``volume_min``, a multiple of ``volume_step``;
+    * ``"value"`` — value ÷ (contract size × entry);
+    * ``"risk_percent"`` / ``"risk_money"`` — the money at risk (*balance* × % ÷
+      100, or as given) ÷ (stop distance × contract size): a stop is needed.
+
+    A value or a risk is rounded down to ``volume_step``; under ``volume_min`` it
+    is refused: «0.004 lots is below the minimum 0.01».
+    """
+    contract = hand_contract(config)
+    if size.mode == SIZE_LOTS:
+        check_volume(size.value, config)
+        return round(size.value, 10)
+    if size.mode == SIZE_VALUE:
+        raw = size.value / (contract * entry)
+    else:
+        if stop_loss is None:
+            raise OrderRefused("A size by risk needs a stop loss.")
+        distance = abs(entry - stop_loss)
+        if distance <= 0:
+            raise OrderRefused("The stop loss is at the entry: there is no risk to size by.")
+        if size.mode == SIZE_RISK_PERCENT:
+            risk = balance * size.value / 100.0
+        else:  # SIZE_RISK_MONEY
+            risk = size.value
+        raw = risk / (distance * contract)
+    step = getattr(config, "volume_step", None)
+    vmin = getattr(config, "volume_min", None)
+    lots = _floor_to_step(raw, step)
+    if vmin is not None and lots < vmin * (1.0 - 1e-9):
+        raise OrderRefused(
+            f"{lots_text(raw, step)} lots is below the minimum {lots_text(vmin, step)}"
+        )
+    if lots <= 0:
+        raise OrderRefused(
+            f"{lots_text(raw, step)} lots is less than the lot step {lots_text(step or 0, step)}"
+        )
+    return lots
+
+
+def hand_level_lots(
+    targets: tuple[Target, ...],
+    lots_opened: float,
+    config: SimulateConfig,
+    *,
+    first: int = 1,
+    open_lots: float | None = None,
+) -> list[float | None]:
+    """
+    The lots each target closes: its share of *lots_opened*, rounded down to the
+    lot step; ``None`` for the last target, which closes what is left.
+
+    Refused when a target's lots are under ``volume_min``, when one would leave
+    less than ``volume_min`` open, and when the targets before the last close the
+    whole position.  *first* numbers the targets (TP2 after a reached TP1);
+    *open_lots* is what is open now (``lots_opened`` by default).
+    """
+    step = getattr(config, "volume_step", None)
+    vmin = getattr(config, "volume_min", None)
+    left = lots_opened if open_lots is None else open_lots
+    out: list[float | None] = []
+    for i, target in enumerate(targets):
+        number = first + i
+        if i == len(targets) - 1:
+            out.append(None)
+            break
+        part = _floor_to_step(target.share * lots_opened, step)
+        share = f"{target.share * 100:g}%"
+        if part <= 0 or (vmin is not None and part < vmin * (1.0 - 1e-9)):
+            minimum = lots_text(vmin if vmin is not None else (step or 0), step)
+            raise OrderRefused(
+                f"TP{number} closes {share} of {lots_text(lots_opened, step)} lots: "
+                f"{lots_text(target.share * lots_opened, step)}, below the minimum {minimum}"
+            )
+        left = round(left - part, 10)
+        if left <= SIZE_EPSILON:
+            raise OrderRefused(f"TP{number} closes the whole position: TP{number + 1} gets nothing")
+        if vmin is not None and left < vmin * (1.0 - 1e-9):
+            raise OrderRefused(
+                f"TP{number} would leave {lots_text(left, step)} lots open, below the minimum "
+                f"{lots_text(vmin, step)}"
+            )
+        out.append(part)
+    return out
+
+
+def check_stop_and_targets(
+    buy: bool,
+    stop_loss: float | None,
+    targets: tuple[Target, ...],
+    reference: float,
+    where: str,
+    *,
+    first: int = 1,
+) -> None:
+    """
+    MetaTrader's rule for a stop and targets: a buy's stop under *reference*, its
+    targets over it and each over the one before; a sell's the other way.
+    *where* names the reference in the refusal («the bid 3899.01», «its price
+    3904.80»).
+    """
+    side = "buy" if buy else "sell"
+    if stop_loss is not None:
+        if buy and not stop_loss < reference:
+            raise OrderRefused(f"The stop loss of a buy must be below {where}")
+        if not buy and not stop_loss > reference:
+            raise OrderRefused(f"The stop loss of a sell must be above {where}")
+    for i, target in enumerate(targets):
+        number = first + i
+        if buy and not target.price > reference:
+            raise OrderRefused(f"TP{number} of a {side} must be above {where}")
+        if not buy and not target.price < reference:
+            raise OrderRefused(f"TP{number} of a {side} must be below {where}")
+        if i:
+            before = targets[i - 1].price
+            if buy and not target.price > before:
+                raise OrderRefused(f"TP{number} must be above TP{number - 1}")
+            if not buy and not target.price < before:
+                raise OrderRefused(f"TP{number} must be below TP{number - 1}")
+
+
+def check_order_price(
+    side: str, kind: str, price: float, bid: float, ask: float, digits: int | None = None
+) -> None:
+    """MetaTrader's rule for a pending order's price: a buy limit under the ask, a
+    buy stop over it; a sell limit over the bid, a sell stop under it."""
+    buy = side == SIDE_BUY
+    if kind == ORDER_LIMIT:
+        if buy and not price < ask:
+            raise OrderRefused(f"A buy limit must be below the ask {price_text(ask, digits)}")
+        if not buy and not price > bid:
+            raise OrderRefused(f"A sell limit must be above the bid {price_text(bid, digits)}")
+    elif buy and not price > ask:
+        raise OrderRefused(f"A buy stop must be above the ask {price_text(ask, digits)}")
+    elif not buy and not price < bid:
+        raise OrderRefused(f"A sell stop must be below the bid {price_text(bid, digits)}")
+
+
+def order_fill_price(
+    side: str, kind: str, price: float | None, bid: float, ask: float
+) -> float | None:
+    """
+    The price an order fills at on a tick of *bid* and *ask*, or ``None`` when the
+    tick does not trigger it.
+
+    As MetaTrader's tester fills on ticks, at the tick's own price: «Execution is
+    performed by the current Bid and Ask market prices at the moment of
+    triggering» — a buy at the ask, a sell at the bid.  A market order fills at
+    once; a buy limit once the ask is at its price or under it (so at its price or
+    better), a sell limit once the bid is at it or over it; a buy stop once the ask
+    is at its price or over it (at it or worse), a sell stop once the bid is at it
+    or under it.
+    """
+    buy = side == SIDE_BUY
+    fill = ask if buy else bid
+    if kind == ORDER_MARKET:
+        return fill
+    if kind == ORDER_LIMIT:
+        hit = ask <= price if buy else bid >= price
+    else:  # ORDER_STOP
+        hit = ask >= price if buy else bid <= price
+    return fill if hit else None
+
+
+def hand_margin(lots: float, price: float, contract: float, config: SimulateConfig) -> float:
+    """The margin a hand position locks: lots × contract size × price ÷ leverage (as
+    ``margin_for`` with the venue's contract)."""
+    return lots * contract * price / config.leverage
+
+
+def hand_commission(
+    lots: float, fill: float, contract: float, config: SimulateConfig
+) -> tuple[float, float | None]:
+    """
+    ``(charged at the fill, the rate each exit pays)`` for a hand position.
+
+    MetaTrader's per-lot commission is the whole round turn, charged at the fill
+    (a partial close carries its share); a fixed one too.  A percentage is of
+    each fill's value: the fill's now (lots × contract × price × rate), each
+    exit's at its own price (``hand_exit_fee``).
+    """
+    if config.commission_type == COMMISSION_TYPE_PER_LOT:
+        return lots * config.commission, None
+    if config.commission_type == COMMISSION_TYPE_FIXED:
+        return config.commission, None
+    return lots * contract * fill * config.commission, config.commission
+
+
+def hand_exit_fee(
+    pos: _InternalPosition, exit_price: float, closed_size: float | None = None
+) -> float:
+    """The exit side of a hand position's percentage commission: the rate × what
+    the slice is worth at *exit_price*; 0 for any other commission."""
+    hand = pos.hand
+    if hand is None or not hand.exit_fee_rate:
+        return 0.0
+    if closed_size is None or closed_size >= pos.size or pos.size <= 0:
+        frac = 1.0
+    else:
+        frac = closed_size / pos.size
+    return hand.exit_fee_rate * pos.pnl_per_price_unit * frac * exit_price
