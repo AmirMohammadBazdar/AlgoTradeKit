@@ -32,6 +32,77 @@ CLOSE_REASON_TP_PARTIAL = "tp_rr"  # Intermediate TP level hit (multi-RR)
 CLOSE_REASON_RF = "rf"              # Risk-free / break-even SL hit
 CLOSE_REASON_FC = "force_close"     # Force-closed by ExitSignal
 CLOSE_REASON_EOD = "end_of_data"    # Position open at last candle — closed at market
+CLOSE_REASON_HAND = "hand"  # Closed by hand: nothing left open (v1.4.0)
+CLOSE_REASON_HAND_PARTIAL = "hand_part"  # Closed by hand in part: the rest still open (v1.4.0)
+
+
+# ---------------------------------------------------------------------------
+# _HandPlan  (mutable, private) — a hand position's own plan (v1.4.0)
+# ---------------------------------------------------------------------------
+
+
+class _HandPlan:
+    """
+    What a position opened by a hand order (``SimulationStepper.place``, v1.4.0)
+    carries of its own, where a strategy's position follows the config.
+
+    Attributes
+    ----------
+    kind : str
+        The order that opened it: ``"market"``, ``"limit"`` or ``"stop"``.
+    targets : tuple[Target, ...]
+        Every target as it stands, the reached ones first (``pos.last_rr_hit``
+        counts them); ``pos.tp_level_prices`` holds their prices.
+    level_lots : list[float | None]
+        The lots each target closes, worked out from its share of
+        ``lots_opened`` when the order was placed; ``None`` for the last: the rest.
+    stop_to_entry_after_tp1, stop_to_tp1_after_tp2 : bool
+        The position's stop rules.
+    lots_opened : float
+        The lots filled.
+    contract : float
+        Units of the asset in one lot.
+    exit_fee_rate : float | None
+        A percentage commission's rate, charged again on each exit's value (the
+        entry's is charged at the fill); ``None`` — the commission is all charged
+        at the fill.
+    comment : str
+        The order's comment.
+    """
+
+    __slots__ = (
+        "kind",
+        "targets",
+        "level_lots",
+        "stop_to_entry_after_tp1",
+        "stop_to_tp1_after_tp2",
+        "lots_opened",
+        "contract",
+        "exit_fee_rate",
+        "comment",
+    )
+
+    def __init__(
+        self,
+        kind: str,
+        targets: tuple,
+        level_lots: list,
+        stop_to_entry_after_tp1: bool,
+        stop_to_tp1_after_tp2: bool,
+        lots_opened: float,
+        contract: float,
+        exit_fee_rate: float | None,
+        comment: str,
+    ) -> None:
+        self.kind = kind
+        self.targets = targets
+        self.level_lots = level_lots
+        self.stop_to_entry_after_tp1 = stop_to_entry_after_tp1
+        self.stop_to_tp1_after_tp2 = stop_to_tp1_after_tp2
+        self.lots_opened = lots_opened
+        self.contract = contract
+        self.exit_fee_rate = exit_fee_rate
+        self.comment = comment
 
 
 # ---------------------------------------------------------------------------
@@ -116,6 +187,11 @@ class _InternalPosition:
         That candle's spread (v1.4.0), set the same way: ``ask − close`` of a
         candle that carries an ``ask``, else the config's.  ``None`` — the
         config's ``spread``.
+    hand : _HandPlan | None
+        A position opened by a hand order (v1.4.0): its own targets, their lots,
+        its stop rules and its commission; ``None`` for a strategy's position,
+        which follows the config.  A hand position may have no stop
+        (``stop_loss`` ``None``).
     """
 
     __slots__ = (
@@ -136,6 +212,7 @@ class _InternalPosition:
         "sl_history",               # list[dict] — SL-state change log (v0.7.4)
         "bar_rising",  # bool | None — the walked candle's way (v1.4.0)
         "bar_spread",  # float | None — the walked candle's spread (v1.4.0)
+        "hand",  # _HandPlan | None — a hand position's own plan (v1.4.0)
     )
 
     def __init__(
@@ -186,6 +263,8 @@ class _InternalPosition:
         # The candle being walked under MetaTrader's rules (v1.4.0)
         self.bar_rising: bool | None = None
         self.bar_spread: float | None = None
+        # A hand position's own plan (v1.4.0); None — the config's
+        self.hand: _HandPlan | None = None
 
     # ------------------------------------------------------------------
     # PnL helpers
@@ -254,11 +333,14 @@ class ClosedTrade:
     exit_price : float
         Fill price at exit: a buy's bid; a sell's ask under MetaTrader's rules.
     initial_stop_loss : float
-        SL price at time of entry.
+        SL price at time of entry (``None`` for a hand position opened without
+        a stop, v1.4.0).
     final_stop_loss : float
-        SL price when the trade was closed (may have moved for trailing/RF).
+        SL price when the trade was closed (may have moved for trailing/RF;
+        ``None`` for a hand position without a stop).
     take_profit : float | None
-        TP target at time of entry (may be ``None``).
+        TP target at time of entry (may be ``None``); a hand position's first
+        target.
     size : float
         Size realised by **this** close event: base-asset units (exchange)
         or lots (MT5).  Equal to the position's full size unless this is a
@@ -282,10 +364,12 @@ class ClosedTrade:
         PnL expressed in R-multiples (net_pnl / risk_amount).
     close_reason : str
         One of: ``"sl"``, ``"tp"``, ``"tp_rr"``, ``"rf"``,
-        ``"force_close"``, ``"end_of_data"``.  ``"tp_rr"`` marks a partial
+        ``"force_close"``, ``"end_of_data"``, and for a close by hand
+        (v1.4.0) ``"hand"`` and ``"hand_part"``.  ``"tp_rr"`` marks a partial
         realisation at an intermediate multi-RR level (the position is
         still open afterwards with reduced size); ``"tp"`` always means
-        nothing remains open after this event.
+        nothing remains open after this event.  ``"hand_part"`` and ``"hand"``
+        are the same for a close by hand.
     rr_levels_hit : int
         Number of multi-RR TP levels hit before close (0 for non-multi-RR).
     max_favourable_excursion : float
