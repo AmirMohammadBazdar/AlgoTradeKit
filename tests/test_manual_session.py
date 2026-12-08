@@ -421,7 +421,7 @@ class TestTheModule:
     def test_it_exports_the_session(self):
         import AlgoTradeKit.manual as manual
 
-        assert manual.__all__ == ["ManualSession"]
+        assert manual.__all__ == ["ManualBacktest", "ManualSession"]
 
     def test_nothing_imports_manual_and_manual_imports_no_trader_or_notify(self):
         """``manual`` is a top-level user of the library, as ``trader`` is: it imports
@@ -434,7 +434,18 @@ class TestTheModule:
         root = Path(AlgoTradeKit.__file__).parent
         for path in root.rglob("*.py"):
             inside = path.relative_to(root).parts[0] == "manual"
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+            tree = ast.parse(path.read_text(encoding="utf-8"))
+            # The package's own lazy re-export, inside its __getattr__, as run_live's of
+            # trader is: `from AlgoTradeKit import ManualBacktest` (v1.4.0 Part 5)
+            lazy = set()
+            if path == root / "__init__.py":
+                lazy = {
+                    id(node)
+                    for function in ast.walk(tree)
+                    if isinstance(function, ast.FunctionDef) and function.name == "__getattr__"
+                    for node in ast.walk(function)
+                }
+            for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom):
                     names = [node.module or ""] + [alias.name for alias in node.names]
                 elif isinstance(node, ast.Import):
@@ -444,5 +455,7 @@ class TestTheModule:
                 parts = {part for name in names for part in name.split(".")}
                 if inside:
                     assert not parts & {"trader", "notify"}, f"{path} imports {names}"
+                elif id(node) in lazy and names == ["manual", "ManualBacktest"]:
+                    continue
                 else:
                     assert "manual" not in parts, f"{path} imports {names}"
