@@ -347,7 +347,10 @@ const DATE_FMT = (ms) => {
 // ═══════════════════════════════════════════════════════════════
 function wsConnect() {
   const dot = document.getElementById('wsdot');
-  ws = new WebSocket(`ws://${location.host}/ws`);
+  // v1.4.0: the socket is `ws` beside this page's own address, so the report works under
+  // a path (a manual backtest's /s/<id>/report/) as at its server's root (/ws).
+  const base = (location.pathname || '/').replace(/[^/]*$/, '');
+  ws = new WebSocket(`ws://${location.host}${base}ws`);
   ws.onopen = () => { dot.className = 'live'; };
   ws.onclose = () => { dot.className = ''; setTimeout(wsConnect, 2000); };
   ws.onerror = () => ws.close();
