@@ -5,7 +5,8 @@ Serialise a ``SimulateReport`` into a JSON-safe dict that the report
 HTML page can consume directly.
 
 All numeric values are rounded to a sensible precision.  ``None`` values
-are preserved as ``null`` in JSON.  Timestamps remain as UTC milliseconds
+are preserved as ``null`` in JSON, and so is a value that is not finite
+(NaN, ±inf: strict JSON has neither).  Timestamps remain as UTC milliseconds
 (the chart's Chart.js dataset uses them directly).
 
 Public functions
@@ -46,10 +47,17 @@ SESSION_LABELS = {
 
 
 def _r(v: float | None, n: int = 2) -> float | None:
-    """Round float to *n* decimal places or return None."""
-    if v is None or (isinstance(v, float) and math.isnan(v)):
+    """Round *v* to *n* decimal places; None for a missing value and for one that
+    is not finite.  JSON has no NaN and no Infinity: the page reads the payload
+    with ``JSON.parse``, which refuses the whole message for one of them, and the
+    page stays on «Loading report data…».  The profit factor of a report with no
+    losing trade is ``inf``, and that includes every report with no trade yet."""
+    if v is None:
         return None
-    return round(float(v), n)
+    v = float(v)
+    if not math.isfinite(v):
+        return None
+    return round(v, n)
 
 
 # ---------------------------------------------------------------------------
