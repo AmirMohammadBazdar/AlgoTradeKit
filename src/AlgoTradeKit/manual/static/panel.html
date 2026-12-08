@@ -1,0 +1,526 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Manual backtest — AlgoTradeKit</title>
+<style>
+:root{
+  --bg:#0d1117; --bg2:#161b22; --bg3:#21262d; --border:#30363d;
+  --text:#e6edf3; --text2:#8b949e; --text3:#6e7681; --accent:#58a6ff;
+  --up:#3fb950; --down:#f85149; --warn:#d29922;
+}
+*{box-sizing:border-box}
+html,body{margin:0;background:var(--bg);color:var(--text)}
+body{font:13px/1.45 -apple-system,BlinkMacSystemFont,'Segoe UI',system-ui,sans-serif}
+#hdr{height:40px;display:flex;align-items:center;gap:12px;padding:0 16px;background:var(--bg2);
+     border-bottom:1px solid var(--border);position:sticky;top:0;z-index:3}
+#logo{font-size:12px;font-weight:600;color:var(--accent);letter-spacing:.04em;text-decoration:none}
+#title{font-size:13px;font-weight:600}
+#venue{font-size:12px;color:var(--text2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#conn{margin-left:auto;display:flex;align-items:center;gap:6px;font-size:11px;color:var(--text2);
+      white-space:nowrap}
+#wsdot{width:8px;height:8px;border-radius:50%;background:var(--down)}
+#wsdot.live{background:var(--up)} #wsdot.conn{background:var(--warn)}
+main{max-width:1180px;margin:0 auto;padding:16px}
+section{background:var(--bg2);border:1px solid var(--border);border-radius:8px;margin-bottom:16px}
+section>h2{margin:0;padding:10px 14px;font-size:11px;font-weight:600;letter-spacing:.06em;
+           color:var(--text2);border-bottom:1px solid var(--border);display:flex;align-items:center;
+           gap:10px}
+.body{padding:12px 14px}
+#notice{margin-bottom:12px;padding:8px 12px;border:1px solid var(--warn);border-radius:6px;
+        color:var(--warn);background:rgba(210,153,34,.08)}
+#looker{margin-bottom:12px}
+.wrap{overflow-x:auto}
+table{width:100%;border-collapse:collapse}
+th{font-size:11px;font-weight:600;color:var(--text3);text-align:left;padding:6px 8px;
+   border-bottom:1px solid var(--border);white-space:nowrap}
+td{padding:8px;border-bottom:1px solid var(--bg3);vertical-align:middle}
+tr:last-child td{border-bottom:none}
+td.name{font-weight:600;max-width:280px;overflow-wrap:anywhere}
+.num{text-align:right;font-variant-numeric:tabular-nums;white-space:nowrap}
+.nowrap{white-space:nowrap}
+.pos{color:var(--up)} .neg{color:var(--down)}
+.muted{color:var(--text2)} .small{font-size:11px}
+td.acts{white-space:nowrap;text-align:right}
+.btn{height:26px;padding:0 10px;margin-left:4px;border-radius:5px;border:1px solid var(--border);
+     background:var(--bg3);color:var(--text);font-size:12px;cursor:pointer;font-family:inherit}
+.btn:hover{border-color:var(--text3)}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#0d1117;font-weight:600}
+.btn.danger:hover{border-color:var(--down);color:var(--down)}
+a.link{color:var(--accent);text-decoration:none;font-weight:600;margin-left:10px}
+a.link:hover{text-decoration:underline}
+.job{padding:6px 0;border-bottom:1px solid var(--bg3)}
+.job:last-child{border-bottom:none}
+.job .jx{font-size:12px;color:var(--text2);margin:2px 0 4px}
+.job .jx.neg{color:var(--down)} .job .jx.pos{color:var(--up)}
+.bar{height:3px;background:var(--bg3);border-radius:2px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent)}
+.job.done .bar i{background:var(--up)} .job.failed .bar i{background:var(--down)}
+.form label{display:flex;flex-direction:column;gap:4px;font-size:11px;color:var(--text2)}
+.form input,.form select{height:30px;padding:0 8px;border-radius:5px;border:1px solid var(--border);
+     background:var(--bg);color:var(--text);font:13px system-ui,sans-serif;min-width:0}
+.form input:focus,.form select:focus{outline:none;border-color:var(--accent)}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px;margin-top:14px}
+.pair{display:flex;gap:6px;align-items:center}
+.pair input{flex:1}
+.unit{font-size:12px;color:var(--text2);white-space:nowrap}
+label.check{flex-direction:row;align-items:center;gap:8px;font-size:12px;color:var(--text)}
+label.check input{height:auto}
+.search{display:flex;gap:6px}
+.search input{flex:1}
+#sym-status{margin:6px 0}
+.results{max-height:260px;overflow-y:auto;border:1px solid var(--border);border-radius:6px;
+         background:var(--bg)}
+.grp{position:sticky;top:0;padding:4px 10px;font-size:11px;font-weight:600;color:var(--text3);
+     background:var(--bg2);border-bottom:1px solid var(--bg3)}
+.sym{padding:5px 10px;cursor:pointer;display:flex;gap:10px;align-items:baseline}
+.sym:hover{background:var(--bg3)}
+.sym.on{background:rgba(88,166,255,.15)}
+.sym b{font-weight:600}
+.spec{margin-top:8px}
+.actions{display:flex;align-items:center;gap:12px;margin-top:16px}
+.actions .btn{margin-left:0;height:32px;padding:0 18px}
+</style>
+</head>
+<body>
+<header id="hdr">
+  <a id="logo" href="https://github.com/AmirMohammadBazdar/AlgoTradeKit" target="_blank"
+     rel="noopener">AlgoTradeKit</a>
+  <span id="title">Manual backtest</span>
+  <span id="venue"></span>
+  <span id="conn"><span id="wsdot"></span><span id="wslbl">Connecting…</span></span>
+</header>
+<main>
+  <div id="notice" hidden></div>
+  <div id="looker" class="muted small" hidden>This page only looks: open it with its key to make or
+    change backtests.</div>
+
+  <section id="sec-list">
+    <h2>BACKTESTS <span id="folder" class="muted"></span></h2>
+    <div class="body">
+      <div class="wrap">
+        <table>
+          <thead><tr>
+            <th>Name</th><th>Symbol</th><th>Range</th><th>Replay at</th>
+            <th class="num">Trades</th><th class="num">Net</th><th>Last opened</th><th></th>
+          </tr></thead>
+          <tbody id="rows"></tbody>
+        </table>
+      </div>
+      <div id="empty" class="muted">No backtest yet — make one below.</div>
+    </div>
+  </section>
+
+  <section id="sec-jobs" hidden>
+    <h2>ACTIVITY</h2>
+    <div class="body" id="jobs"></div>
+  </section>
+
+  <section id="sec-new" hidden>
+    <h2>NEW BACKTEST</h2>
+    <div class="body form">
+      <label>Symbol
+        <span class="search">
+          <input id="f-search" placeholder="Search a name or a description" autocomplete="off">
+          <button class="btn" data-act="refresh" title="Read the venue's symbols again">↻</button>
+        </span>
+      </label>
+      <div id="sym-status" class="muted small"></div>
+      <div id="sym-results" class="results"></div>
+      <input id="f-symbol" type="hidden">
+      <div id="spec" class="spec muted">Pick a symbol.</div>
+
+      <div class="grid">
+        <label>Start <input id="f-start" type="date"></label>
+        <label>End <input id="f-end" type="date"></label>
+        <label>History before the start
+          <span class="pair"><input id="f-history" type="number" min="0" max="365" step="1">
+            <span class="unit">days</span></span></label>
+        <label>Initial balance
+          <span class="pair"><input id="f-balance" type="number" min="0" step="any">
+            <span class="unit" id="f-currency"></span></span></label>
+        <label>Leverage <input id="f-leverage" type="number" min="0" step="any"></label>
+        <label>Spread <input id="f-spread" type="number" min="0" step="any"></label>
+        <label>Commission
+          <span class="pair"><input id="f-commission" type="number" min="0" step="any">
+            <span class="unit" id="f-commission-unit"></span></span></label>
+        <label>Ticks <select id="f-ticks"></select></label>
+        <label>Default size
+          <span class="pair">
+            <select id="f-size-mode">
+              <option value="lots">lots</option>
+              <option value="risk_percent">% of balance at risk</option>
+              <option value="risk_money">money at risk</option>
+              <option value="value">position value</option>
+            </select>
+            <input id="f-size-value" type="number" min="0" step="any">
+          </span></label>
+        <label id="venue-ask-row" class="check" hidden>
+          <input id="f-venue-ask" type="checkbox"> Use the ticks' own spread</label>
+        <label id="strategy-row" class="check" hidden>
+          <input id="f-strategy" type="checkbox"> Strategy on the charts
+          <span id="strategy-name" class="muted"></span></label>
+      </div>
+      <div class="actions">
+        <button class="btn primary" data-act="create">Create</button>
+        <span id="form-msg" class="muted"></span>
+      </div>
+    </div>
+  </section>
+</main>
+<script>
+'use strict';
+// ═══════════════════════════════════════════════════════════════
+//  The manual backtest's panel (v1.4.0): the saved backtests, the venue's
+//  symbols and a new backtest's form. Everything is done by the server; this
+//  page shows what it is sent and asks for what is clicked.
+// ═══════════════════════════════════════════════════════════════
+const _q = new URLSearchParams(location.search);
+const editKey = _q.get('key');
+let ws = null, retryTimer = null;
+let hello = null, editor = true;
+let backtests = [], jobs = [];
+let symbols = [], symIndex = {};
+let symMeta = {read: 0, total: 0, done: true, error: null, groups: 'path'};
+let picked = null;
+// The most symbols a search shows: typing narrows them
+const SHOW_MAX = 300;
+const FMT = new Intl.NumberFormat('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+const TICKS = {venue: "the venue's", candles: 'made from 1m candles'};
+const SIZE_DEFAULT = {risk_percent: 1, risk_money: 100, value: 10000};
+
+const $ = id => document.getElementById(id);
+function esc(text){
+  return String(text ?? '').replace(/[&<>"']/g,
+    c => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[c]));
+}
+// The panel's own folder of addresses: a backtest's pages are beside it
+function base(){ return (location.pathname || '/').replace(/[^/]*$/, ''); }
+function keyQuery(){ return editKey ? `?key=${encodeURIComponent(editKey)}` : ''; }
+function chartLink(id){ return `${base()}s/${id}/${keyQuery()}`; }
+function reportLink(id){ return `${base()}s/${id}/report/${keyQuery()}`; }
+
+// ═══════════════════════════════════════════════════════════════
+//  WEBSOCKET
+// ═══════════════════════════════════════════════════════════════
+function wsConnect(){
+  const dot = $('wsdot'), lbl = $('wslbl');
+  dot.className = 'conn'; lbl.textContent = 'Connecting…';
+  ws = new WebSocket(`ws://${location.host}${base()}ws${keyQuery()}`);
+  ws.onopen = () => { dot.className = 'live'; lbl.textContent = 'Live'; };
+  ws.onclose = () => { dot.className = ''; lbl.textContent = 'Disconnected';
+    clearTimeout(retryTimer); retryTimer = setTimeout(wsConnect, 2000); };
+  ws.onerror = () => ws.close();
+  ws.onmessage = e => { try { handleMsg(JSON.parse(e.data)); } catch (err) { console.error(err); } };
+}
+function send(msg, quiet){
+  if (ws && ws.readyState === 1) { ws.send(JSON.stringify(msg)); return true; }
+  if (!quiet) say('Not connected to the program: try again in a moment.');
+  return false;
+}
+
+function handleMsg(msg){
+  switch (msg.type) {
+    case 'hello': hello = msg; editor = msg.edit !== false; applyHello(); break;
+    case 'list': backtests = msg.backtests || []; renderList(); break;
+    case 'symbols': setSymbols(msg); break;
+    case 'symbols_update': updateSymbols(msg); break;
+    case 'jobs': jobs = msg.jobs || []; renderJobs(); break;
+    case 'symbol': applyPick(msg); break;
+    case 'refused': refused(msg); break;
+  }
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  WHAT THE PROGRAM SAYS FIRST
+// ═══════════════════════════════════════════════════════════════
+function applyHello(){
+  const d = hello.defaults || {};
+  $('venue').textContent = hello.venue ? hello.venue.label : '';
+  $('folder').textContent = hello.folder || '';
+  $('sec-new').hidden = !editor;
+  $('looker').hidden = editor;
+  fill('f-history', d.history_days);
+  fill('f-balance', d.balance);
+  fill('f-leverage', d.leverage);
+  fill('f-end', addDays(d.today, -1));
+  fill('f-start', addDays(d.today, -7));
+  ['f-start', 'f-end'].forEach(id => { if (d.today) $(id).max = d.today; });
+  $('f-commission-unit').textContent = d.commission === 'per_lot' ? 'per lot, round turn'
+                                                                   : '% of each fill';
+  const ticks = d.ticks || ['candles'];
+  if (!ticks.includes($('f-ticks').value)) {
+    $('f-ticks').innerHTML = ticks.map(t => `<option value="${t}">${esc(TICKS[t] || t)}</option>`)
+                                  .join('');
+    $('f-ticks').value = ticks[0];
+  }
+  if (!$('f-size-mode').value) $('f-size-mode').value = 'lots';
+  $('venue-ask-row').hidden = !d.venue_ask;
+  $('strategy-row').hidden = !hello.strategy;
+  $('strategy-name').textContent = hello.strategy ? `(${hello.strategy})` : '';
+  renderList();
+  renderSymbols();
+}
+// A field the person has not typed in yet gets the program's default
+function fill(id, value){
+  if (value == null) return;
+  const el = $(id);
+  if (el.value === '' || el.value == null) el.value = String(value);
+}
+function addDays(day, n){
+  if (!day) return null;
+  const t = Date.parse(day + 'T00:00:00Z');
+  return isNaN(t) ? null : new Date(t + n * 86400000).toISOString().slice(0, 10);
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  THE BACKTESTS
+// ═══════════════════════════════════════════════════════════════
+function renderList(){
+  $('empty').hidden = backtests.length > 0;
+  $('rows').innerHTML = backtests.map(rowHtml).join('');
+}
+function rowHtml(b){
+  if (b.error) {
+    return `<tr><td class="name">${esc(b.name)}</td>`
+         + `<td colspan="7" class="neg small">${esc(b.error)}</td></tr>`;
+  }
+  const net = Number(b.net || 0);
+  const netCls = net > 0 ? 'pos' : net < 0 ? 'neg' : 'muted';
+  const other = b.other_venue ? `<div class="muted small">on ${esc(b.venue)}</div>` : '';
+  let acts = '';
+  if (b.open && b.id) {
+    acts += `<a class="link" href="${esc(chartLink(b.id))}" target="_blank" rel="noopener">Chart</a>`
+          + `<a class="link" href="${esc(reportLink(b.id))}" target="_blank" rel="noopener">Report</a>`;
+  }
+  if (b.busy) {
+    acts += `<span class="muted small"> ${esc(b.busy)}…</span>`;
+  } else if (editor) {
+    if (!b.open) acts += button('open', b.name, 'Open', 'primary');
+    acts += button('extend', b.name, 'Extend') + button('rename', b.name, 'Rename')
+          + button('delete', b.name, 'Delete', 'danger');
+  }
+  return `<tr>`
+    + `<td class="name">${esc(b.name)}</td>`
+    + `<td class="nowrap">${esc(b.symbol)}${other}</td>`
+    + `<td class="nowrap">${esc(b.start)} → ${esc(b.end)}</td>`
+    + `<td class="nowrap">${esc(b.clock)}</td>`
+    + `<td class="num">${Number(b.trades || 0)}</td>`
+    + `<td class="num ${netCls}">${net > 0 ? '+' : ''}${FMT.format(net)} ${esc(b.currency)}</td>`
+    + `<td class="nowrap muted small">${b.opened ? esc(when(b.opened)) : 'never'}</td>`
+    + `<td class="acts">${acts}</td></tr>`;
+}
+function button(act, name, label, kind){
+  return `<button class="btn ${kind || ''}" data-act="${act}" data-name="${esc(name)}">`
+       + `${label}</button>`;
+}
+function when(ms){
+  const d = new Date(ms);
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} `
+       + `${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function extendOne(name){
+  const b = backtests.find(x => x.name === name);
+  if (!b) return;
+  const end = prompt(`Extend «${name}» to a later end date (YYYY-MM-DD, after ${b.end}):`, b.end);
+  if (end == null) return;
+  send({type: 'extend', name, end: end.trim()});
+}
+function renameOne(name){
+  const to = prompt(`A new name for «${name}»:`, name);
+  if (to == null || to.trim() === '' || to.trim() === name) return;
+  send({type: 'rename', name, to: to.trim()});
+}
+function deleteOne(name){
+  const folder = String((hello && hello.folder) || 'manual_backtests').split(/[\\/]/).pop();
+  if (!confirm(`Delete «${name}»? It moves to ${folder}/_deleted/.`)) return;
+  send({type: 'delete', name});
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  WHAT IS BEING DONE
+// ═══════════════════════════════════════════════════════════════
+function renderJobs(){
+  $('sec-jobs').hidden = jobs.length === 0;
+  $('jobs').innerHTML = jobs.slice().reverse().map(job => {
+    const pct = job.total ? Math.round(100 * job.done / job.total)
+                          : job.state === 'done' ? 100 : 0;
+    const tone = job.state === 'failed' ? ' neg' : job.state === 'done' ? ' pos' : '';
+    return `<div class="job ${esc(job.state)}">`
+      + `<div><b>${esc(job.name || job.title)}</b> <span class="muted small">${esc(word(job))}</span></div>`
+      + `<div class="jx${tone}">${esc(job.text)}</div>`
+      + `<div class="bar"><i style="width:${pct}%"></i></div></div>`;
+  }).join('');
+}
+function word(job){
+  if (job.state === 'running') {
+    return {create: 'making it', open: 'opening it', extend: 'extending it'}[job.kind] || 'working';
+  }
+  return {waiting: 'waiting', done: 'done', failed: 'failed'}[job.state] || job.state;
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  THE VENUE'S SYMBOLS
+// ═══════════════════════════════════════════════════════════════
+function setSymbols(msg){
+  symbols = msg.symbols || [];
+  symIndex = {};
+  symbols.forEach((row, i) => { symIndex[row[0]] = i; });
+  symMeta = {read: msg.read, total: msg.total, done: msg.done, error: msg.error,
+             groups: msg.groups || symMeta.groups};
+  renderSymbols();
+}
+function updateSymbols(msg){
+  (msg.symbols || []).forEach(row => {
+    const i = symIndex[row[0]];
+    if (i == null) { symIndex[row[0]] = symbols.length; symbols.push(row); }
+    else symbols[i] = row;
+  });
+  Object.assign(symMeta, {read: msg.read, total: msg.total, done: msg.done,
+                          error: msg.error === undefined ? symMeta.error : msg.error});
+  renderSymbols();
+}
+function renderSymbols(){
+  const q = String($('f-search').value || '').trim().toLowerCase();
+  const found = symbols.filter(r => !q || r[0].toLowerCase().includes(q)
+                                      || String(r[1] || '').toLowerCase().includes(q));
+  const shown = found.slice(0, SHOW_MAX);
+  // Grouped: MetaTrader's path or the quote asset; a path not read yet goes last
+  const groups = new Map();
+  shown.forEach(r => {
+    const g = r[2] == null ? null : (r[2] || 'Other');
+    if (!groups.has(g)) groups.set(g, []);
+    groups.get(g).push(r);
+  });
+  const order = [...groups.keys()].filter(g => g !== null).sort((a, b) => a.localeCompare(b));
+  if (groups.has(null)) order.push(null);
+  const current = picked && picked.symbol;
+  $('sym-results').innerHTML = order.map(g =>
+    `<div class="grp">${g === null ? 'Group not read yet' : esc(g)}</div>`
+    + groups.get(g).map(r =>
+      `<div class="sym${r[0] === current ? ' on' : ''}" data-act="pick" data-symbol="${esc(r[0])}">`
+      + `<b>${esc(r[0])}</b><span class="muted">${esc(r[1])}</span></div>`).join('')
+  ).join('') || `<div class="muted small" style="padding:8px 10px">`
+              + `${symbols.length ? 'Nothing matches.' : 'No symbols yet.'}</div>`;
+  let status;
+  if (symMeta.error) status = symMeta.error;
+  else if (!symMeta.done && symMeta.groups === 'path') {
+    status = `${symMeta.total} symbols — reading MetaTrader's groups: `
+           + `${symMeta.read} of ${symMeta.total} (the ones shown first)`;
+  } else status = `${symMeta.total} symbols`;
+  if (found.length > shown.length) {
+    status += ` · ${found.length - shown.length} more match: type to narrow`;
+  }
+  $('sym-status').textContent = status;
+  $('sym-status').className = symMeta.error ? 'neg small' : 'muted small';
+  wanted(shown.filter(r => r[2] == null).map(r => r[0]).slice(0, 200));
+}
+// The names shown are read first
+let wantedTimer = null, lastWanted = '';
+function wanted(names){
+  const text = names.join('\n');
+  if (!names.length || text === lastWanted) return;
+  lastWanted = text;
+  clearTimeout(wantedTimer);
+  wantedTimer = setTimeout(() => send({type: 'search', names}, true), 300);
+}
+
+function pickOne(symbol){
+  if (!symbol) return;
+  $('f-symbol').value = symbol;
+  picked = {symbol, pending: true};
+  $('spec').textContent = `${symbol}: reading its specification…`;
+  send({type: 'pick', symbol});
+  renderSymbols();
+}
+function applyPick(msg){
+  picked = msg;
+  $('f-symbol').value = msg.symbol;
+  $('spec').textContent = msg.text;
+  $('f-currency').textContent = msg.currency || '';
+  $('f-spread').value = String(msg.spread);
+  $('f-commission').value = String(msg.commission);
+  if ($('f-size-mode').value === 'lots') $('f-size-value').value = String(msg.volume_min);
+  else fill('f-size-value', SIZE_DEFAULT[$('f-size-mode').value]);
+  formMsg('');
+  renderSymbols();
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  A NEW BACKTEST
+// ═══════════════════════════════════════════════════════════════
+function numberOf(id){
+  const text = String($(id).value ?? '').trim();
+  if (text === '') return null;
+  const n = Number(text);
+  return isNaN(n) ? text : n;
+}
+function createOne(){
+  // A venue that lists no symbols: the typed name is the symbol
+  const symbol = String($('f-symbol').value || '').trim()
+              || (symbols.length ? '' : String($('f-search').value || '').trim());
+  const msg = {
+    type: 'create', symbol,
+    start: $('f-start').value, end: $('f-end').value,
+    history_days: numberOf('f-history'),
+    balance: numberOf('f-balance'), leverage: numberOf('f-leverage'),
+    spread: numberOf('f-spread'), commission: numberOf('f-commission'),
+    ticks: $('f-ticks').value,
+    venue_ask: !$('venue-ask-row').hidden && !!$('f-venue-ask').checked,
+    size_mode: $('f-size-mode').value, size_value: numberOf('f-size-value'),
+    strategy_on_charts: !$('strategy-row').hidden && !!$('f-strategy').checked,
+  };
+  formMsg('');
+  send(msg);
+}
+function refused(msg){
+  if (msg.about === 'create' || msg.about === 'pick') formMsg(msg.text, true);
+  else say(msg.text);
+}
+function formMsg(text, bad){
+  $('form-msg').textContent = text || '';
+  $('form-msg').className = bad ? 'neg' : 'muted';
+}
+let sayTimer = null;
+function say(text){
+  $('notice').textContent = text || '';
+  $('notice').hidden = !text;
+  clearTimeout(sayTimer);
+  if (text) sayTimer = setTimeout(() => { $('notice').hidden = true; }, 10000);
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  CLICKS
+// ═══════════════════════════════════════════════════════════════
+document.addEventListener('click', ev => {
+  let el = ev.target;
+  if (el && el.closest) el = el.closest('[data-act]');
+  const act = el && el.dataset ? el.dataset.act : null;
+  if (!act) return;
+  const name = el.dataset.name;
+  if (act === 'open') send({type: 'open', name});
+  else if (act === 'extend') extendOne(name);
+  else if (act === 'rename') renameOne(name);
+  else if (act === 'delete') deleteOne(name);
+  else if (act === 'pick') pickOne(el.dataset.symbol);
+  else if (act === 'create') createOne();
+  else if (act === 'refresh') send({type: 'refresh_symbols'});
+});
+$('f-search').addEventListener('input', renderSymbols);
+$('f-size-mode').addEventListener('change', () => {
+  const mode = $('f-size-mode').value;
+  $('f-size-value').value = mode === 'lots'
+    ? String(picked && picked.volume_min != null ? picked.volume_min : '')
+    : String(SIZE_DEFAULT[mode]);
+});
+$('f-ticks').addEventListener('change', () => {
+  if ($('f-ticks').value !== 'venue') $('f-venue-ask').checked = false;
+});
+
+wsConnect();
+</script>
+</body>
+</html>
