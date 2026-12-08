@@ -1,0 +1,934 @@
+"""
+AlgoTradeKit.manual._replay
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+A manual backtest's replay (v1.4.0): one clock, in Python, for every chart and
+every browser of a backtest.
+
+The clock moves the session (``ManualSession``): its ticks go through the
+library's engine, orders fill and positions close, and every page is sent what
+changed — the charts their candles, the page its clock.  Nothing past the
+replay's time ever reaches a page.
+
+* ▶ moves it *speed* × real time, in ten steps a second; a step that takes
+  longer than that to play makes the replay slower, never its steps bigger.
+  Any time without 1m candles (a weekend, a break) takes no time at all.
+* ▶| plays one tick, or to the end of the candle the replay is in, of any
+  timeframe on the page.
+* Go to a later time plays every tick up to it; an earlier one goes back
+  (``ManualSession.go_back``), once the page has said OK.
+* With the pause switch on, the replay stops at the tick that fills an order or
+  closes a position, all or part, whatever moved it, and always at the end.
+* The venue's ticks come a day at a time ahead of the replay, through the
+  panel's one-job-at-a-time queue; the replay waits at a day whose ticks are
+  not there yet, and goes on by itself.
+
+Each open backtest has one of these, on a thread of its own: every page's
+message about the replay or a chart is handled there, one at a time, so the
+session and the charts are only ever touched by it.
+
+The charts, their arrangement on a wide screen, their indicators and the
+viewer's drawings are kept in ``charts.json`` beside ``session.json``.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+import queue
+import re
+import threading
+import time
+from collections.abc import Callable
+from datetime import datetime, timezone
+from typing import Any
+
+from ..data._utils import TIMEFRAME_MS, normalize_timeframe
+from ._charts import (
+    DAY,
+    MIN,
+    TIMEFRAMES,
+    Candles,
+    ChartFeed,
+    bucket_length,
+    bucket_start,
+)
+from ._journal import Saver, read_json, write_json
+from ._server import ChartView, page_channel
+from ._session import TICKS_VENUE
+
+log = logging.getLogger("algotradekit.manual.replay")
+
+#: The clock moves this often while it plays (seconds).
+TICK_S = 0.1
+#: The speeds offered, × real time.
+SPEEDS = (1, 2, 5, 10, 30, 60, 300, 900, 3600)
+SPEED = 10
+#: The step sizes besides the charts' timeframes.
+STEP_TICK = "tick"
+CHARTS_FILE = "charts.json"
+#: The layout of ``charts.json``; a later one raises its number.
+CHARTS_FORMAT = 1
+#: What a page without the key is told when it asks for a change.
+LOOK_ONLY = "This page only looks: open it with its key."
+#: The page's requests that change the backtest (a page without the key may not).
+_EDITS = frozenset(
+    {
+        "play",
+        "pause",
+        "speed",
+        "size",
+        "pause_switch",
+        "step",
+        "goto",
+        "add_chart",
+        "remove_chart",
+        "arrange",
+        "sizes",
+    }
+)
+_DRAWING_MESSAGES = ("drawing_updated", "drawing_deleted", "drawing_lock_changed")
+_VIEW = re.compile(r"^v([1-9][0-9]{0,5})$")
+
+
+class _Refused(Exception):
+    """A request refused, in the words the page shows."""
+
+
+class Replay:
+    """
+    A manual backtest's clock and charts.  *owner* is the ``ManualBacktest``:
+    its server, its key, its job queue (the ticks ahead) and its panel (told when
+    the replay pauses).
+    """
+
+    def __init__(self, owner: Any, bid: str, session: Any, candles: Candles) -> None:
+        self.owner = owner
+        self.bid = bid
+        self.session = session
+        self.candles = candles
+        settings = session.settings
+        info = settings["symbol_info"]
+        self.symbol = str(settings["symbol"])
+        self.digits = int(info["digits"])
+        self._lot_digits = _decimals(float(info.get("volume_step") or 0.01))
+        self._venue_ticks = settings.get("ticks") == TICKS_VENUE
+        own = settings.get("replay") if isinstance(settings.get("replay"), dict) else {}
+        self.speed = own.get("speed") if own.get("speed") in SPEEDS else SPEED
+        self.step = str(own.get("step") or "")
+        self.pause_on = bool(own.get("pause", True))
+        self.playing = False
+        self.status = ""
+        self.waiting: int | None = None  # the day whose ticks the replay waits for
+        self._pending: tuple | None = None  # a step or a Go to that waits for ticks
+        self._asked: set[int] = set()  # days asked of the job queue
+        self._day: int | None = None  # the day the ticks ahead were last asked for
+        self._next_due = 0.0
+        self.feeds: dict[str, ChartFeed] = {}
+        self.rows: list[list[str]] = []
+        self.sizes: dict | None = None
+        self.next_view = 1
+        self._layout: dict = {}
+        self._views: frozenset[str] = frozenset()
+        self._doc: dict | None = None  # charts.json as last made: what the saver writes
+        self._saver = Saver(self._write_charts)
+        self._queue: queue.Queue = queue.Queue()
+        self._thread: threading.Thread | None = None
+        self._stopped = False
+
+    # ------------------------------------------------------------------
+    # Made, started, stopped (any thread but the replay's own)
+    # ------------------------------------------------------------------
+
+    def build(self) -> None:
+        """The charts, as ``charts.json`` keeps them (one 1m chart without it),
+        each made at where the replay stands and sent to its pages."""
+        doc = self._read_charts()
+        charts = doc.get("charts") or {}
+        clock = self.session.clock
+        forming = self._forming(clock)
+        for vid in sorted(charts, key=_view_number):
+            spec = charts[vid]
+            feed = self._new_feed(vid, spec["timeframe"])
+            feed.rebuild(self.candles, clock, forming)
+            for recipe in spec.get("indicators") or ():
+                try:
+                    feed.add_spec(recipe)
+                except Exception as exc:  # a recipe this release cannot make
+                    log.warning("manual backtest: an indicator of %s: %s", vid, exc)
+            for drawing in spec.get("drawings") or ():
+                if _drawing_ok(drawing):
+                    feed.add_drawing(drawing)
+            self.feeds[vid] = feed
+        if not self.feeds:
+            feed = self._new_feed("v1", "1m")
+            feed.rebuild(self.candles, clock, forming)
+            self.feeds["v1"] = feed
+        numbers = [_view_number(v) for v in self.feeds]
+        self.next_view = max([int(doc.get("next") or 1), *[n + 1 for n in numbers]])
+        known = set(self.feeds)
+        rows = [[v for v in row if v in known] for row in doc.get("rows") or () if row]
+        placed = {v for row in rows for v in row}
+        rows = [row for row in rows if row]
+        rows += [[v] for v in sorted(known - placed, key=_view_number)]
+        self.rows = rows
+        self.sizes = _sizes_ok(doc.get("sizes"), self.rows)
+        for feed in self.feeds.values():
+            self._attach(feed)
+        self._refresh_layout()
+        self._make_doc()
+        if not (self.session.path / CHARTS_FILE).exists():
+            self._saver.soon()
+        self._ahead()
+        self._state()
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._run, name="manual-replay", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """No more replay: its thread ends, ``charts.json`` is written now."""
+        self._stopped = True
+        self._queue.put(None)
+        thread = self._thread
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout=10)
+        self._saver.cancel()
+        self._write_charts()
+
+    def post(self, kind: str, *args: Any) -> None:
+        """A message for the replay's thread."""
+        if not self._stopped:
+            self._queue.put((kind, args))
+
+    # ------------------------------------------------------------------
+    # What the server asks (its loop thread)
+    # ------------------------------------------------------------------
+
+    def layout(self) -> dict:
+        """The chart page's layout (``ChartPage``'s shape, with the replay's)."""
+        return dict(self._layout, title=self.session.name)
+
+    def chart_target(self, view: str) -> Callable[[dict], None] | None:
+        if view not in self._views:
+            return None
+        return lambda message: self.post("chart", view, message)
+
+    def page_message(self, message: dict, reply: Callable[[dict], None]) -> None:
+        self.post("page", message, reply)
+
+    # ------------------------------------------------------------------
+    # The thread
+    # ------------------------------------------------------------------
+
+    def _run(self) -> None:
+        while not self._stopped:
+            timeout = None
+            if self.playing and self.waiting is None:
+                timeout = max(0.0, self._next_due - time.monotonic())
+            try:
+                item = self._queue.get(timeout=timeout)
+            except queue.Empty:
+                item = None
+            if item is None and self._stopped:
+                return
+            if item is not None:
+                kind, args = item
+                reply = args[-1] if kind == "page" else None
+                try:
+                    self._handle(kind, *args)
+                except _Refused as refused:
+                    if reply is not None:
+                        reply({"type": "refused", "text": str(refused)})
+                except Exception as exc:  # a venue's error, in its own words
+                    log.warning("manual backtest %s: %s failed: %s", self.bid, kind, exc)
+                    if reply is not None:
+                        reply({"type": "refused", "text": _words(exc)})
+                    else:
+                        self._pause(_words(exc))
+                        self._state()
+            if self.playing and self.waiting is None and time.monotonic() >= self._next_due:
+                try:
+                    self._tick()
+                except Exception as exc:
+                    log.warning("manual backtest %s: the replay stopped: %s", self.bid, exc)
+                    self._pause(_words(exc))
+                    self._state()
+
+    def _handle(self, kind: str, *args: Any) -> None:
+        if kind == "page":
+            self._page(*args)
+        elif kind == "chart":
+            self._chart(*args)
+        elif kind == "ticks_done":
+            self._ticks_done(*args)
+        elif kind == "renamed":
+            self._refresh_layout()
+            self._make_doc()
+            self._saver.soon()
+        elif kind == "extended":
+            self.candles = args[0]
+            self._day = None
+            if self.status.startswith("The end"):
+                self.status = ""
+            self._ahead()
+            self._state()
+
+    # ------------------------------------------------------------------
+    # The page's requests
+    # ------------------------------------------------------------------
+
+    def _page(self, message: dict, reply: Callable[[dict], None]) -> None:
+        kind = message.get("type")
+        if kind in _EDITS and message.get("_editor", True) is False:
+            raise _Refused(LOOK_ONLY)
+        if kind == "play":
+            self._play()
+        elif kind == "pause":
+            self._stop_playing()
+        elif kind == "speed":
+            speed = message.get("speed")
+            if isinstance(speed, bool) or speed not in SPEEDS:
+                raise _Refused(f"Speed: one of {', '.join(f'×{s}' for s in SPEEDS)}.")
+            self.speed = int(speed)
+            self._keep_settings()
+        elif kind == "size":
+            size = str(message.get("size") or "")
+            if size not in self._steps():
+                raise _Refused(f"Step: one of {', '.join(self._steps())}.")
+            self.step = size
+            self._keep_settings()
+        elif kind == "pause_switch":
+            self.pause_on = bool(message.get("on"))
+            self._keep_settings()
+        elif kind == "step":
+            self._step()
+        elif kind == "goto":
+            self._goto(message.get("to"), bool(message.get("confirm")), reply)
+        elif kind == "add_chart":
+            self._add_chart(message.get("timeframe"))
+        elif kind == "remove_chart":
+            self._remove_chart(str(message.get("view") or ""))
+        elif kind == "arrange":
+            self._arrange(message)
+        elif kind == "sizes":
+            self._set_sizes(message.get("sizes"))
+        else:
+            return
+        self._state()
+
+    def _keep_settings(self) -> None:
+        self.session._update_settings(
+            replay={"speed": self.speed, "step": self.step, "pause": self.pause_on}
+        )
+
+    # ------------------------------------------------------------------
+    # Playing
+    # ------------------------------------------------------------------
+
+    def _play(self) -> None:
+        if self.session.clock >= self.session.end_ms:
+            self.status = self._end_text()
+            return
+        self.playing = True
+        self.status = ""
+        self._next_due = time.monotonic()
+
+    def _stop_playing(self) -> None:
+        if self.playing:
+            self.playing = False
+            self.owner._after_pause(self)
+
+    def _pause(self, status: str | None = None) -> None:
+        """Stopped: by itself (a fill, a close, the end) or by what went wrong."""
+        self.playing = False
+        if status is not None:
+            self.status = status
+        self.owner._after_pause(self)
+
+    def _tick(self) -> None:
+        now = time.monotonic()
+        # Ten steps a second; a step that took longer delays the next one rather than
+        # making it bigger
+        self._next_due = max(self._next_due + TICK_S, now)
+        session = self.session
+        clock = session.clock
+        end = session.end_ms
+        if clock >= end:
+            self._pause(self._end_text())
+            self._state()
+            return
+        jump = self._past_gap(clock)
+        if jump > clock:  # no candle there: no time at all
+            session._replay_to(jump)
+            clock = session.clock
+        target = min(clock + int(self.speed * TICK_S * 1000), end)
+        if target > clock:
+            self._move(target, halt=self.pause_on, kind="tick")
+        elif clock >= end:
+            self._pause(self._end_text())
+        self._state()
+
+    def _past_gap(self, clock: int) -> int:
+        """Where the replay goes on from *clock*: the same place inside a candle,
+        else just before the next candle's first tick (the end when none is left)."""
+        minute = (clock + 1) // MIN * MIN
+        i = self.candles.at_or_after(minute)
+        if i >= len(self.candles):
+            return self.session.end_ms
+        first = int(self.candles.t[i])
+        return clock if first == minute else min(first - 1, self.session.end_ms)
+
+    def _step(self) -> None:
+        self._stop_playing()
+        session = self.session
+        clock, end = session.clock, session.end_ms
+        if clock >= end:
+            self.status = self._end_text()
+            return
+        i = self.candles.at_or_after((clock + 1) // MIN * MIN)
+        if i >= len(self.candles):
+            target = end
+        elif self.step == STEP_TICK:
+            day = max(clock + 1, int(self.candles.t[i])) // DAY * DAY
+            if not session._ticks_ready(day):
+                self._pending = ("step",)
+                self._wait(day)
+                return
+            after = session._next_tick(clock)
+            target = end if after is None else after
+        else:
+            size = self.step if self.step in TIMEFRAME_MS else self._steps()[-1]
+            if size == STEP_TICK:
+                size = "1m"
+            anchor = max(clock + 1, int(self.candles.t[i]))
+            opening = int(bucket_start(anchor, size, self.candles.origin))
+            target = opening + bucket_length(size) - 1
+        self._move(min(target, end), halt=self.pause_on, kind="step")
+
+    def _goto(self, to: Any, confirm: bool, reply: Callable[[dict], None]) -> None:
+        if isinstance(to, bool) or not isinstance(to, (int, float)) or not math.isfinite(to):
+            raise _Refused("Go to: give a date and a time.")
+        self._stop_playing()
+        session = self.session
+        target = int(to) - 1  # the replay stands at *to*: every tick before it played
+        clock = session.clock
+        if target == clock:
+            return
+        if target < clock:
+            back, actions, positions = session._back_counts(target)
+            if back >= clock:
+                return
+            if not confirm:
+                reply(
+                    {
+                        "type": "back_preview",
+                        "to": int(to),
+                        "actions": actions,
+                        "positions": positions,
+                    }
+                )
+                return
+            session.go_back(back)
+            self._pending, self.waiting = None, None
+            self._rebuild_all()
+            self.status = f"Went back: {_removed(positions, actions)}."
+            self.owner._after_pause(self)
+            self._day = None
+            self._ahead()
+            return
+        self._move(min(target, session.end_ms), halt=self.pause_on, kind="goto")
+
+    def _move(self, target: int, *, halt: bool, kind: str) -> None:
+        """Play to *target* — kind ``"tick"`` (playing), ``"step"`` or ``"goto"`` —
+        once its ticks are there; then the charts, and what happened."""
+        session = self.session
+        clock = session.clock
+        if target <= clock:
+            return
+        missing = self._missing(clock, target, kind)
+        if missing:
+            if kind == "tick":  # as far as the ticks go
+                self._wait(missing[0])
+                target = min(target, missing[0] - 1)
+                if target <= clock:
+                    return
+            else:
+                self._pending = ("move", target, halt, kind)
+                self._wait(missing[0])
+                for day in missing[1:]:
+                    self._ask(day)
+                return
+        closed, events, halted = session._replay_to(target, stop=halt)
+        clock = session.clock
+        forming = self._forming(clock)
+        for feed in list(self.feeds.values()):
+            self._update(feed, clock, forming, whole=kind == "goto")
+        if halted:
+            what = self._what(closed, events)
+            prefix = f"Stopped at {_hms(clock)}: " if kind == "goto" else "Paused: "
+            self._pause(prefix + what)
+        elif clock >= session.end_ms:
+            self._pause(self._end_text())
+        elif kind != "tick":
+            if self.waiting is None:
+                self.status = ""
+            self.owner._after_pause(self)
+        self._ahead()
+
+    def _update(self, feed: ChartFeed, clock: int, forming: tuple | None, *, whole: bool) -> None:
+        """One chart to *clock*: its candles folded on, its indicators followed;
+        sent whole (a jump) or as what changed."""
+        bars = feed.fold(self.candles, clock, forming)
+        if whole:
+            feed.indicator_points(force=True)
+            feed.chart._send_init()
+            return
+        points, new = feed.indicator_points()
+        for payload in new:
+            feed.view.send({"type": "add_indicator", "indicator": payload})
+        # What a page that connects now is sent, before what changed goes out
+        feed.chart._refresh_init_cache()
+        if bars or points:
+            feed.view.send({"type": "candles", "clock": clock, "bars": bars, "points": points})
+
+    def _rebuild_all(self) -> None:
+        clock = self.session.clock
+        forming = self._forming(clock)
+        for feed in self.feeds.values():
+            feed.rebuild(self.candles, clock, forming)
+            feed.chart._send_init()
+
+    def _forming(self, clock: int) -> tuple | None:
+        """The minute being played at *clock*: ``(minute, open, high, low, close,
+        ticks)`` of its bids so far, or ``None``."""
+        minute = clock // MIN * MIN
+        if clock - minute == MIN - 1 or not self.candles.has(minute):
+            return None
+        piece = self.session._forming(minute, clock)
+        return None if piece is None else (minute, *piece)
+
+    # ------------------------------------------------------------------
+    # The ticks ahead
+    # ------------------------------------------------------------------
+
+    def _missing(self, clock: int, target: int, kind: str) -> list[int]:
+        """The days from *clock* to *target* whose ticks are not there yet: every
+        day with candles, or — a Go to with nothing open or pending — the day it
+        lands on."""
+        if not self._venue_ticks:
+            return []
+        days = self.candles.days((clock + 1) // MIN * MIN, target)
+        if kind == "goto" and days:
+            session = self.session
+            if not session.positions and not session.orders:
+                days = days[-1:]
+        return [day for day in days if not self.session._ticks_ready(day)]
+
+    def _wait(self, day: int) -> None:
+        self.waiting = day
+        self.status = f"Waiting for the ticks of {_date(day)}…"
+        self._ask(day)
+
+    def _ask(self, day: int) -> None:
+        if day not in self._asked:
+            self._asked.add(day)
+            self.owner._queue_ticks(self, day)
+
+    def _ahead(self) -> None:
+        """The ticks of the replay's day and of the next day with candles, asked
+        for once the replay is in a new day."""
+        if not self._venue_ticks:
+            return
+        clock = self.session.clock
+        day = (clock + 1) // DAY * DAY
+        if day == self._day:
+            return
+        self._day = day
+        at, end = day, self.session.end_ms
+        for _ in range(2):
+            i = self.candles.at_or_after(at)
+            if i >= len(self.candles) or int(self.candles.t[i]) > end:
+                break
+            found = int(self.candles.t[i]) // DAY * DAY
+            if not self.session._ticks_ready(found):
+                self._ask(found)
+            at = found + DAY
+
+    def _ticks_done(self, day: int, error: str | None) -> None:
+        self._asked.discard(day)
+        if error:
+            self.waiting, self._pending = None, None
+            self._pause(error)
+            self._state()
+            return
+        if self.waiting != day:
+            return
+        self.waiting = None
+        self.status = ""
+        pending, self._pending = self._pending, None
+        if pending is not None:
+            if pending[0] == "step":
+                self._step()
+            else:
+                _, target, halt, kind = pending
+                self._move(target, halt=halt, kind=kind)
+        elif self.playing:
+            self._next_due = time.monotonic()
+        self._state()
+
+    # ------------------------------------------------------------------
+    # The charts
+    # ------------------------------------------------------------------
+
+    def _new_feed(self, vid: str, timeframe: str) -> ChartFeed:
+        return ChartFeed(
+            vid,
+            timeframe,
+            symbol=self.symbol,
+            digits=self.digits,
+            key=self.owner.key,
+            ticks_are_volume=self.session.settings.get("venue") == "metatrader",
+        )
+
+    def _attach(self, feed: ChartFeed) -> None:
+        """The chart talks to its pages through the manual backtest's server."""
+        view = ChartView(self.owner._server, self.bid, feed.view_id)
+        view.on_message = lambda message, vid=feed.view_id: self.post("chart", vid, message)
+        feed.view = view
+        chart = feed.chart
+        chart._server = view
+        chart._shown = True
+        chart._send_init()
+
+    def _add_chart(self, timeframe: Any) -> None:
+        timeframe = _timeframe(timeframe)
+        vid = f"v{self.next_view}"
+        self.next_view += 1
+        feed = self._new_feed(vid, timeframe)
+        clock = self.session.clock
+        feed.rebuild(self.candles, clock, self._forming(clock))
+        self.feeds[vid] = feed
+        self._attach(feed)
+        self.rows.append([vid])
+        if self.sizes is not None:
+            self.sizes = None
+        self._layout_changed()
+
+    def _remove_chart(self, vid: str) -> None:
+        if vid not in self.feeds:
+            raise _Refused(f"No chart {vid} on this page.")
+        del self.feeds[vid]
+        self.rows = [row for row in ([v for v in r if v != vid] for r in self.rows) if row]
+        self.sizes = None
+        self._refresh_layout()
+        self.owner._server.close_view(self.bid, vid)
+        self._layout_changed()
+
+    def _arrange(self, message: dict) -> None:
+        if message.get("reset"):
+            rows = [[v] for v in sorted(self.feeds, key=_view_number)]
+        else:
+            rows = message.get("rows")
+            flat = [v for row in rows for v in row] if _rows_shape(rows) else None
+            if flat is None or sorted(flat) != sorted(self.feeds) or len(set(flat)) != len(flat):
+                raise _Refused("That arrangement does not hold every chart once.")
+            rows = [list(row) for row in rows if row]
+        self.rows = rows
+        self.sizes = None
+        self._layout_changed()
+
+    def _set_sizes(self, sizes: Any) -> None:
+        sizes = _sizes_ok(sizes, self.rows)
+        if sizes is None:
+            raise _Refused("Those sizes do not fit the arrangement.")
+        self.sizes = sizes
+        self._layout_changed()
+
+    def _layout_changed(self) -> None:
+        self._refresh_layout()
+        self.owner._server.send(page_channel(self.bid), {"type": "layout_changed"})
+        self._make_doc()
+        self._saver.soon()
+
+    def _refresh_layout(self) -> None:
+        views = sorted(self.feeds, key=_view_number)
+        self._layout = {
+            "title": self.session.name,
+            "theme": "dark",
+            "sync": {"time": True, "crosshair": True},
+            "stackUpright": True,
+            "rows": [list(row) for row in self.rows],
+            "views": [{"id": v, "title": self.feeds[v].title} for v in views],
+            "replay": "server",
+            "sizes": self.sizes,
+        }
+        self._views = frozenset(views)
+
+    def _chart(self, vid: str, message: dict) -> None:
+        feed = self.feeds.get(vid)
+        if feed is None or not isinstance(message, dict):
+            return
+        kind = message.get("type")
+        editor = message.get("_editor", True) is not False
+        chart = feed.chart
+        if kind == "replay_arm":
+            return  # the chart's own replay is not this page's
+        if kind == "set_timeframe":
+            if not editor:
+                return
+            try:
+                timeframe = _timeframe(message.get("tf") or "1m")
+            except _Refused as refused:
+                feed.view.send({"type": "timeframe_error", "message": str(refused)})
+                return
+            feed.timeframe = timeframe
+            clock = self.session.clock
+            feed.rebuild(self.candles, clock, self._forming(clock))
+            chart._send_init()
+            self._layout_changed()
+            self._state()
+            return
+        if kind == "compute_indicator":
+            if editor:
+                feed.add_spec(message.get("params") or {})
+                self._changed()
+            return
+        if kind == "remove_indicator":
+            if editor:
+                chart._handle_browser_message(message)
+                feed._sent.pop(str(message.get("name")), None)
+                self._changed()
+            return
+        if kind in _DRAWING_MESSAGES:
+            if editor:
+                self._drawing(feed, kind, message)
+            return
+        chart._handle_browser_message(message)
+
+    def _drawing(self, feed: ChartFeed, kind: str, message: dict) -> None:
+        """The viewer's drawing: kept, and shown on the chart's other pages."""
+        chart = feed.chart
+        payload = message.get("drawing") if kind == "drawing_updated" else None
+        did = payload.get("id") if isinstance(payload, dict) else message.get("id")
+        known = next((d for d in chart._drawings if d.id == did), None)
+        if known is None:
+            if kind == "drawing_updated" and _drawing_ok(payload):
+                feed.add_drawing(payload)
+                self._changed()
+            return
+        chart._handle_browser_message(message)
+        if kind == "drawing_deleted":
+            if all(d.id != did for d in chart._drawings):
+                feed.view.send({"type": "remove_drawing", "id": did})
+        else:
+            feed.view.send({"type": "update_drawing", "drawing": known.to_dict()})
+        self._changed()
+
+    def _changed(self) -> None:
+        self._make_doc()
+        self._saver.soon()
+        self._state()
+
+    # ------------------------------------------------------------------
+    # charts.json
+    # ------------------------------------------------------------------
+
+    def _read_charts(self) -> dict:
+        path = self.session.path / CHARTS_FILE
+        try:
+            doc = read_json(path)
+        except FileNotFoundError:
+            return {}
+        except (OSError, ValueError) as exc:
+            log.warning("manual backtest: %s is not readable (%s): one 1m chart", path, exc)
+            return {}
+        if not isinstance(doc, dict) or int(doc.get("format", 1)) > CHARTS_FORMAT:
+            return {}
+        charts = {}
+        for vid, spec in (doc.get("charts") or {}).items():
+            if _VIEW.match(str(vid)) and isinstance(spec, dict):
+                if spec.get("timeframe") in TIMEFRAMES:
+                    charts[str(vid)] = spec
+        rows = doc.get("rows") if _rows_shape(doc.get("rows")) else []
+        return {"charts": charts, "rows": rows, "sizes": doc.get("sizes"), "next": doc.get("next")}
+
+    def _make_doc(self) -> None:
+        self._doc = {
+            "format": CHARTS_FORMAT,
+            "next": self.next_view,
+            "rows": [list(row) for row in self.rows],
+            "sizes": self.sizes,
+            "charts": {vid: feed.snapshot() for vid, feed in self.feeds.items()},
+        }
+
+    def _write_charts(self) -> None:
+        doc = self._doc
+        if doc is None:
+            return
+        session = self.session
+        with session._lock:  # a rename moves the folder under it
+            try:
+                write_json(session.path / CHARTS_FILE, dict(doc, saved=int(time.time() * 1000)))
+            except OSError as exc:
+                log.warning("manual backtest: %s not written: %s", CHARTS_FILE, exc)
+
+    # ------------------------------------------------------------------
+    # What the page is sent
+    # ------------------------------------------------------------------
+
+    def _steps(self) -> list[str]:
+        timeframes = sorted({f.timeframe for f in self.feeds.values()}, key=TIMEFRAME_MS.get)
+        return [STEP_TICK, *timeframes]
+
+    def _state(self) -> None:
+        steps = self._steps()
+        if self.step not in steps:
+            self.step = steps[1] if len(steps) > 1 else STEP_TICK
+        session = self.session
+        self.owner._server.send(
+            page_channel(self.bid),
+            {
+                "type": "replay",
+                "clock": session.clock,
+                "start": session.start_ms,
+                "end": session.end_ms,
+                "playing": self.playing,
+                "speed": self.speed,
+                "speeds": list(SPEEDS),
+                "step": self.step,
+                "steps": steps,
+                "pause": self.pause_on,
+                "status": self.status,
+                "waiting": self.waiting is not None,
+                "charts": {vid: feed.counts() for vid, feed in self.feeds.items()},
+            },
+        )
+
+    def _end_text(self) -> str:
+        return (
+            f"The end of the backtest ({_minute(self.session.end_ms)}): Extend it in the panel "
+            "to go on."
+        )
+
+    def _what(self, closed: list, events: list[dict]) -> str:
+        """What stopped the replay, in words."""
+        kinds = self._kinds()
+        parts = []
+        for event in events:
+            ticket = event["ticket"]
+            name = kinds.get(ticket, "order")
+            if event["event"] == "filled":
+                parts.append(f"#{ticket} {name} filled at {self._price(event['price'])}")
+            elif event["event"] == "cancelled":
+                parts.append(f"#{ticket} {name} cancelled: {event['reason']}")
+        for trade in closed:
+            parts.append(
+                f"#{trade.trade_id} closed {trade.size:.{self._lot_digits}f} at "
+                f"{self._price(trade.exit_price)} ({trade.close_reason}), {trade.net_pnl:+,.2f}"
+            )
+        return "; ".join(parts)
+
+    def _kinds(self) -> dict[int, str]:
+        """Each ticket's order as words: «buy», «buy limit», «sell stop»."""
+        session = self.session
+        with session._lock:
+            places = [a for a in session._effective if a.get("action") == "place"]
+        out = {}
+        for action in places:
+            order = action.get("order") or {}
+            side, kind = order.get("side", ""), order.get("kind", "")
+            out[int(action["ticket"])] = side if kind == "market" else f"{side} {kind}"
+        return out
+
+    def _price(self, value: float) -> str:
+        return f"{value:.{self.digits}f}"
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _view_number(vid: str) -> int:
+    found = _VIEW.match(str(vid))
+    return int(found.group(1)) if found else 0
+
+
+def _timeframe(value: Any) -> str:
+    try:
+        timeframe = normalize_timeframe(str(value))
+    except ValueError:
+        timeframe = str(value)
+    if timeframe not in TIMEFRAMES:
+        raise _Refused(f"{value!r} is not a timeframe here: {' '.join(TIMEFRAMES)}.")
+    return timeframe
+
+
+def _rows_shape(rows: Any) -> bool:
+    return isinstance(rows, list) and all(
+        isinstance(row, list) and all(isinstance(v, str) for v in row) for row in rows
+    )
+
+
+def _sizes_ok(sizes: Any, rows: list[list[str]]) -> dict | None:
+    """Sizes that fit *rows*: one positive number per row, and per chart."""
+    if not isinstance(sizes, dict):
+        return None
+    flex_rows, cells = sizes.get("rows"), sizes.get("cells")
+    if not isinstance(flex_rows, list) or len(flex_rows) != len(rows):
+        return None
+    if not isinstance(cells, dict):
+        return None
+    numbers = [*flex_rows, *cells.values()]
+    if not all(_positive(n) for n in numbers):
+        return None
+    known = {v for row in rows for v in row}
+    if not set(cells) <= known:
+        return None
+    return {"rows": [float(n) for n in flex_rows], "cells": {k: float(v) for k, v in cells.items()}}
+
+
+def _positive(value: Any) -> bool:
+    return (
+        not isinstance(value, bool)
+        and isinstance(value, (int, float))
+        and math.isfinite(value)
+        and 0 < value < 1000
+    )
+
+
+def _drawing_ok(payload: Any) -> bool:
+    """A drawing from a page that can be kept: a dict with an id and a type."""
+    if not isinstance(payload, dict):
+        return False
+    did, kind = payload.get("id"), payload.get("type")
+    return isinstance(did, str) and 0 < len(did) <= 100 and isinstance(kind, str) and bool(kind)
+
+
+def _decimals(step: float) -> int:
+    text = f"{step:.10f}".rstrip("0")
+    return len(text.split(".")[1]) if "." in text else 0
+
+
+def _removed(positions: int, actions: int) -> str:
+    def count(n: int, word: str) -> str:
+        return f"no {word}" if n == 0 else f"{n} {word}{'' if n == 1 else 's'}"
+
+    return f"{count(positions, 'position')} and {count(actions, 'action')} removed"
+
+
+def _date(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d")
+
+
+def _minute(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+
+
+def _hms(ms: int) -> str:
+    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).strftime("%H:%M:%S")
+
+
+def _words(exc: BaseException) -> str:
+    text = str(exc).strip()
+    return text or type(exc).__name__
