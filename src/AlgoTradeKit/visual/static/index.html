@@ -818,6 +818,12 @@ let candleCountLimit=null;
 // shows what the server offers, asks for one, and redraws on the new init.
 let sourceTimeframe=null, displayTimeframe=null, timeframeList=[], tfPending=null;
 
+// A manual backtest's chart (v1.4.0): the replay's clock is the server's. Its
+// candles come as they move ({type:'candles'}), its own ⏵⏵ REPLAY and countdown are
+// hidden, a chart sent whole again keeps the viewer's zoom, and in a page Space and
+// Shift+→ go to the page's replay bar.
+let serverReplay = false;
+
 // The decimals of this chart's prices (v1.3.1): the program's (Chart.price_precision,
 // worked out from the symbol's closes), from the init; lightweight-charts' own 2 until
 // it says. The candle series' format makes the axis, its grid's step and every label on
@@ -3946,8 +3952,16 @@ function ctxDelete(){
 }
 // Clear toolbar — only removes UNLOCKED drawings
 function clearDrawings(){
-  Object.keys(drawings).forEach(k=>{ if(!drawings[k].locked) delete drawings[k]; });
+  const yours=[];
+  Object.keys(drawings).forEach(k=>{
+    if(drawings[k].locked) return;
+    if(isViewerDrawing(drawings[k])) yours.push(k);
+    delete drawings[k];
+  });
   selectedId=null; hoverId=null; redrawAll();
+  // v1.4.0: a program that keeps the viewer's drawings (a manual backtest) forgets
+  // them too; any other knows none of them
+  if(ws&&ws.readyState===1) yours.forEach(id=>ws.send(JSON.stringify({type:'drawing_deleted',id})));
 }
 function notifyDrawingChanged(d){
   if(ws&&ws.readyState===1) ws.send(JSON.stringify({type:'drawing_updated',drawing:d}));
@@ -4921,6 +4935,7 @@ function countdownText(ms){
 // market is shut). Between a close and the next candle's first update: 0:00.
 function countdownNow(){
   if(!countdownOn || snapshot || replay.active || venueDelta == null) return null;
+  if(serverReplay) return null;                  // v1.4.0: the replay's clock is not the feed's
   if(!mainSeries || !allBars.length) return null;
   const tf = displayTfSec();
   if(!tf) return null;
@@ -4979,6 +4994,100 @@ function toggleChartType(){
 function fitAll(){ Object.values(panes).forEach(p=>p.chart.timeScale().fitContent()); }
 
 // ═══════════════════════════════════════════════════════════════
+//  A MANUAL BACKTEST'S REPLAY (v1.4.0)
+//  The server's clock moves the chart: each message holds the candles that
+//  changed since the one before (updated in place, or new) and the indicators'
+//  new points. Nothing past the replay's time is ever sent. Each is answered
+//  ({type:'ack'}) once drawn: the server holds the next one until then.
+// ═══════════════════════════════════════════════════════════════
+function applyCandles(msg){
+  // Answered at the next frame, drawn or not: the server holds the next update until
+  // then, so a page slower than the replay gets the newest state (merged on the
+  // server) instead of falling further behind.
+  requestAnimationFrame(() => sendMsg({type: 'ack'}));
+  if(!mainSeries) return;
+  const bars = Array.isArray(msg.bars) ? msg.bars : [];
+  _feedUpdate = true;              // the feed's, as in streamBar: nothing reaches the page
+  try{
+    bars.forEach(bar => {
+      const n = allBars.length, last = n ? allBars[n - 1] : null;
+      if(last && last.time === bar.time) allBars[n - 1] = bar;
+      else if(!last || last.time < bar.time) allBars.push(bar);
+      else return;                 // older than the newest: the library cannot draw it
+      mainSeries.update(bar);
+      if(volumeSeries) volumeSeries.update(volPoint(bar));
+    });
+    Object.entries(msg.points || {}).forEach(([name, points]) =>
+      (Array.isArray(points) ? points : []).forEach(p => streamPoint(name, p)));
+  }finally{ _feedUpdate = false; }
+  enforceCandleLimit();
+  document.getElementById('barcnt').textContent = allBars.length + ' bars';
+  if(legendNewest) legendToNewest();
+  else {
+    const shown = bars.find(b => b.time === legendTime);
+    if(shown) showLegend(shown);
+  }
+  redrawAll();
+}
+
+// One indicator point, newer than its series' last or in its place
+function streamPoint(name, point){
+  if(!point || point.time == null) return;
+  if(name === 'Cloud (Bull)' || name === 'Cloud (Bear)'){
+    if(!ichimokuCloud) return;
+    const list = name === 'Cloud (Bull)' ? ichimokuCloud.spanA : ichimokuCloud.spanB;
+    const last = list.length ? list[list.length - 1] : null;
+    if(last && last.time === point.time) list[list.length - 1] = point;
+    else if(!last || last.time < point.time) list.push(point);
+    return;
+  }
+  const m = indMeta[name];
+  if(!m) return;
+  if(m.lastTime === undefined){
+    const full = m.full || [];
+    m.lastTime = full.length ? full[full.length - 1].time : -Infinity;
+  }
+  if(point.time < m.lastTime) return;
+  streamIndicator(name, point);
+  m.lastTime = point.time;
+}
+
+// The view before a chart is sent whole: its zoom, and whether its newest candle
+// was in sight
+function replayView(){
+  try{
+    const ts = mainChart.timeScale();
+    const logical = ts.getVisibleLogicalRange(), range = ts.getVisibleRange();
+    if(!logical || !range) return null;
+    return {spacing: ts.options().barSpacing, range,
+            atEdge: logical.to >= allBars.length - 1.5};
+  }catch{ return null; }
+}
+
+// The first time: the newest candles at the library's own spacing. Again: the same
+// zoom, at the newest candle if it was in sight, else at the same times.
+function keepReplayView(was){
+  if(!mainChart) return;
+  const ts = mainChart.timeScale();
+  try{
+    if(was && was.spacing) ts.applyOptions({barSpacing: was.spacing});
+    if(!was || was.atEdge) ts.scrollToRealTime();
+    else ts.setVisibleRange(was.range);
+  }catch{}
+}
+
+// In a page, Space and Shift+→ belong to the page's replay bar
+document.addEventListener('keydown', e => {
+  if(!serverReplay || !embedded || snapshot) return;
+  const tag = (e.target && e.target.tagName) || '';
+  if(/^(INPUT|TEXTAREA|SELECT)$/.test(tag)) return;
+  if(e.code === 'Space'){ postToPage({t: 'replay-key', key: 'play'}); e.preventDefault(); }
+  else if(e.shiftKey && e.key === 'ArrowRight'){
+    postToPage({t: 'replay-key', key: 'step'}); e.preventDefault();
+  }
+});
+
+// ═══════════════════════════════════════════════════════════════
 //  WEBSOCKET
 // ═══════════════════════════════════════════════════════════════
 let ws=null, retryTimer=null;
@@ -5004,6 +5113,7 @@ function wsConnect(){
 function handleMsg(msg){
   switch(msg.type){
     case 'init':{
+      const wasView = msg.serverReplay === true && mainChart ? replayView() : null;  // v1.4.0
       document.getElementById('panes').innerHTML='';
       document.getElementById('panes').appendChild(drawCv);
       document.getElementById('panes').appendChild(ghostCv);
@@ -5039,13 +5149,21 @@ function handleMsg(msg){
       pricePrecision = validPrecision(msg.pricePrecision);  // v1.3.1: the chart's digits
       legendNewest = true;                                  // no pointer on the new panes yet
       _lastCross = null;
+      serverReplay = msg.serverReplay === true;             // v1.4.0
+      if(serverReplay){
+        if(replay.active || replay.picking) replayExit();
+        document.getElementById('rp-btn').style.display = 'none';
+        document.getElementById('rp-sep').style.display = 'none';
+      }
 
       initMain(); resizeOverlays();
       setData(msg.bars||[]);
       (msg.indicators||[]).forEach(addIndicator);
       (msg.drawings||[]).forEach(d=>{ drawings[d.id]=d; });
       enforceCandleLimit();   // server already trims; belt-and-braces
-      redrawAll(); fitAll();
+      redrawAll();
+      if(serverReplay) keepReplayView(wasView); else fitAll();     // v1.4.0
+      updateCountdown();
       syncStylePanel();
       applyZones();                                       // v1.3.0: the program's zones
       setCanvasInteractive(false);
@@ -5059,6 +5177,7 @@ function handleMsg(msg){
       break;
     }
     case 'stream':           streamBar(msg.bar); redrawAll(); break;
+    case 'candles':          applyCandles(msg); break;            // v1.4.0
     case 'stream_indicator': streamIndicator(msg.name,msg.point); break;
     case 'add_indicator':    addIndicator(msg.indicator); break;
     case 'add_drawing':      drawings[msg.drawing.id]=msg.drawing; redrawAll(); break;
