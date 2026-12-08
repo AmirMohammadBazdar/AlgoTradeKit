@@ -34,6 +34,7 @@ import asyncio
 import collections
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -89,6 +90,27 @@ def chart_channel(bid: str, view: str) -> tuple:
 
 def report_channel(bid: str) -> tuple:
     return ("report", bid)
+
+
+def _json(message: dict) -> str:
+    """*message* as strict JSON, the only JSON a page's ``JSON.parse`` reads: a
+    number that is not finite (NaN, ±inf) goes as null.  Python writes one as
+    ``NaN`` or ``Infinity``, and the page then drops the whole message: a report
+    stays on «Loading report data…»."""
+    try:
+        return json.dumps(message, allow_nan=False)
+    except ValueError:
+        return json.dumps(_finite(message), allow_nan=False)
+
+
+def _finite(value: Any) -> Any:
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {key: _finite(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_finite(item) for item in value]
+    return value
 
 
 # ---------------------------------------------------------------------------
@@ -320,10 +342,10 @@ class ManualServer:
             peer = Peer(websocket, f"panel ← {_client(websocket)}")
 
             def reply(message: dict) -> None:
-                self._call(peer.put, json.dumps(message))
+                self._call(peer.put, _json(message))
 
             for message in owner._panel_first(editor):
-                peer.put(json.dumps(message))
+                peer.put(_json(message))
             self._join(PANEL, peer)
             try:
                 while True:
@@ -353,11 +375,11 @@ class ManualServer:
                 kept = dict(self._kept.get(channel, {}))
             for name in ("init", "navigate"):
                 if name in kept:
-                    peer.put(json.dumps(kept[name]))
-            peer.put(json.dumps({"type": "access", "edit": editor}))
+                    peer.put(_json(kept[name]))
+            peer.put(_json({"type": "access", "edit": editor}))
             fresh = _fresh(clock)
             if fresh is not None:
-                peer.put(json.dumps(fresh))
+                peer.put(_json(fresh))
             self._join(channel, peer)
             try:
                 while True:
@@ -382,7 +404,7 @@ class ManualServer:
             with self._lock:
                 kept = self._kept.get(channel, {}).get("report")
             if kept is not None:
-                peer.put(json.dumps(kept))
+                peer.put(_json(kept))
             self._join(channel, peer)
             try:
                 while True:
@@ -434,7 +456,7 @@ class ManualServer:
             self.keep(channel, "navigate", message)
         elif kind == "report_data":
             self.keep(channel, "report", message)
-        self._call(self._fanout, channel, json.dumps(message))
+        self._call(self._fanout, channel, _json(message))
 
     def keep(self, channel: tuple, name: str, message: dict) -> None:
         """What a page that connects to *channel* is sent first (an init clears a
