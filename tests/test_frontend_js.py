@@ -4253,3 +4253,487 @@ out.hidden = document.getElementById('sec-jobs').hidden;
     assert result["hidden"] is False
     assert "XAUUSD: 1m candles 2026-11 (1 of 2)" in result["html"]
     assert "opening it" in result["html"] and 'style="width:50%"' in result["html"]
+
+
+# ---------------------------------------------------------------------------
+# v1.4.0 Part 6 — a manual backtest's page: its replay bar and its charts
+# ---------------------------------------------------------------------------
+# The layout says "replay": "server": the page opens a socket of its own beside its
+# address, shows the replay's state as the server sends it, and sends what is
+# pressed.  XAUUSD on Tuesday 3 November 2026 (broker time, shown as UTC): the
+# replay stands at 14:07:12.
+
+_NOV3_1407 = 1_793_714_832_000  # 2026-11-03 14:07:12, ms
+_NOV3_1400 = 1_793_714_400_000  # 2026-11-03 14:00
+
+_MANUAL = """
+ctx.__sockets = [];
+ctx.WebSocket = function (url) {
+  const s = {url, readyState: 1, sent: [], send(m) { this.sent.push(JSON.parse(m)); },
+             close() {}};
+  ctx.__sockets.push(s);
+  return s;
+};
+ctx.__confirms = [];
+ctx.__answer = true;
+ctx.confirm = text => { ctx.__confirms.push(text); return ctx.__answer; };
+ctx.location.pathname = '/s/ab12cd34/';
+ctx.location.search = '?key=k';
+ctx.__layout = {title: 'XAUUSD 2026-11-03', theme: 'dark', sync: {time: true, crosshair: true},
+  stackUpright: true, rows: [['v1'], ['v2']],
+  views: [{id: 'v1', title: 'XAUUSD 1m'}, {id: 'v2', title: 'XAUUSD 15m'}],
+  replay: 'server', sizes: null};
+ctx.fetch = async () => ({json: async () => JSON.parse(JSON.stringify(ctx.__layout))});
+"""
+
+
+def _filled(text: str, **values: int) -> str:
+    """*text* with each ``$NAME`` in it replaced by its value (a script's braces stay)."""
+    for name, value in values.items():
+        text = text.replace("$" + name, str(value))
+    return text
+
+
+_MANUAL_SETTLE = _SETTLE + _filled(
+    """
+const sock = ctx.__sockets[0];
+const tell = msg => sock.onmessage({data: JSON.stringify(msg)});
+const sent = () => sock.sent.splice(0);
+const STATE = {type: 'replay', clock: $CLOCK - 1, start: $START, end: $END, playing: false,
+  speed: 10,
+  speeds: [1, 2, 5, 10, 30, 60, 300, 900, 3600], step: '1m', steps: ['tick', '1m', '15m'],
+  pause: true, status: '', waiting: false,
+  charts: {v1: {title: 'XAUUSD 1m', timeframe: '1m', drawings: 0, indicators: 0},
+           v2: {title: 'XAUUSD 15m', timeframe: '15m', drawings: 3, indicators: 1}}};
+tell({type: 'access', edit: true});
+tell(STATE);
+const text = id => document.getElementById(id).textContent;
+const key = (code, k, shift = false, target = document.body) =>
+  fire('keydown', target, {code, key: k, shiftKey: shift, preventDefault() {}});
+""",
+    CLOCK=_NOV3_1407,
+    START=_NOV3_1400 - 14 * 3_600_000,
+    END=_NOV3_1400 + 10 * 3_600_000 - 1,
+)
+
+
+def _manual(body: str, extra: str = "") -> dict:
+    return _run(PAGE_HTML, _MANUAL_SETTLE + body, extra_globals=_MANUAL + extra)
+
+
+def test_a_manual_backtests_page_opens_its_own_socket_and_shows_the_replays_state():
+    result = _manual("""
+out.url = sock.url;
+out.manual = ev('manual');
+out.body = document.body._cls.has('manual');
+out.clock = text('mb-clock');
+out.play = text('mb-play');
+out.speed = document.getElementById('mb-speed').value;
+out.speeds = document.getElementById('mb-speed').children.map(o => o.textContent);
+out.size = document.getElementById('mb-size').value;
+out.sizes = document.getElementById('mb-size').children.map(o => o.value);
+out.pause = document.getElementById('mb-pause').checked;
+out.xs = queryAll('.cell-x').length;
+tell(Object.assign({}, STATE, {playing: true, status: 'Paused: #1 buy limit filled at 3899.31'}));
+out.playing = [text('mb-play'), text('mb-status')];
+""")
+    assert result["topLevelError"] is None
+    assert result["url"] == "ws://vps.example:9100/s/ab12cd34/ws?view=page&key=k"
+    assert result["manual"] is True and result["body"] is True
+    assert result["clock"] == "Tue 2026-11-03 14:07:12"
+    assert result["play"] == "▶"
+    assert (result["speed"], result["size"], result["pause"]) == ("10", "1m", True)
+    assert result["speeds"] == ["×1", "×2", "×5", "×10", "×30", "×60", "×300", "×900", "×3600"]
+    assert result["sizes"] == ["tick", "1m", "15m"]
+    assert result["xs"] == 2  # each chart has its ✕
+    assert result["playing"] == ["⏸", "Paused: #1 buy limit filled at 3899.31"]
+
+
+def test_a_plain_chart_page_opens_no_socket_of_its_own():
+    result = _run(
+        PAGE_HTML,
+        _SETTLE + """
+out.sockets = ctx.__sockets.length;
+out.manual = ev('manual');
+out.xs = queryAll('.cell-x').length;
+""",
+        extra_globals=_MANUAL + _LAYOUT,
+    )
+    assert result == {"topLevelError": None, "sockets": 0, "manual": False, "xs": 0}
+
+
+def test_the_bars_controls_send_what_is_pressed():
+    result = _manual("""
+sent();
+ev('manualPlay')();
+ev('manualStep')();
+ev('manualSpeed')('300');
+ev('manualSize')('15m');
+ev('manualPauseSwitch')(false);
+tell(Object.assign({}, STATE, {playing: true}));
+ev('manualPlay')();
+out.sent = sent();
+""")
+    assert result["sent"] == [
+        {"type": "play"},
+        {"type": "step"},
+        {"type": "speed", "speed": 300},
+        {"type": "size", "size": "15m"},
+        {"type": "pause_switch", "on": False},
+        {"type": "pause"},
+    ]
+
+
+def test_space_and_shift_right_play_and_step_from_the_page_and_from_its_charts():
+    result = _manual("""
+sent();
+key('Space', ' ');
+key('ArrowRight', 'ArrowRight', true);
+key('Space', ' ', false, {tagName: 'INPUT'});       // typing: left alone
+fromFrame('v2', {t: 'replay-key', key: 'step'});
+fromFrame('v1', {t: 'replay-key', key: 'play'});
+out.sent = sent();
+""")
+    assert result["sent"] == [
+        {"type": "play"},
+        {"type": "step"},
+        {"type": "step"},
+        {"type": "play"},
+    ]
+
+
+def test_go_to_reads_its_field_in_the_zone_shown_and_an_earlier_time_asks_first():
+    result = _manual(
+        _filled(
+            """
+sent();
+ev('manualGotoOpen')();
+out.field = document.getElementById('mb-goto-at').value;
+document.getElementById('mb-goto-at').value = '2026-11-03T14:30';
+ev('manualGotoSubmit')();
+out.later = sent();
+tell({type: 'back_preview', to: $BACK1, actions: 1, positions: 1});
+out.back = sent();
+ctx.__answer = false;
+tell({type: 'back_preview', to: $BACK2, actions: 2, positions: 0});
+out.declined = sent();
+out.confirms = ctx.__confirms;
+// a chart that shows Tehran's time: the clock and the field follow it
+fromFrame('v1', {t: 'zones', source: 'UTC', display: 'Asia/Tehran'});
+out.tehran = text('mb-clock');
+document.getElementById('mb-goto-at').value = '2026-11-03T18:00';
+ev('manualGotoSubmit')();
+out.fromTehran = sent();
+""",
+            BACK1=_NOV3_1400,
+            BACK2=_NOV3_1400 - 86_400_000,
+        )
+    )
+    assert result["topLevelError"] is None
+    assert result["field"] == "2026-11-03T14:07"
+    assert result["later"] == [{"type": "goto", "to": _NOV3_1400 + 30 * 60_000}]
+    assert result["back"] == [{"type": "goto", "to": _NOV3_1400, "confirm": True}]
+    assert result["declined"] == []
+    assert result["confirms"] == [
+        "Going back to 14:00 removes 1 position and 1 action.",
+        "Going back to 2026-11-02 14:00 removes no position and 2 actions.",
+    ]
+    assert result["tehran"] == "Tue 2026-11-03 17:37:12"
+    assert result["fromTehran"] == [{"type": "goto", "to": _NOV3_1400 + 30 * 60_000}]
+
+
+def test_charts_are_added_from_the_menu_and_removed_by_their_x_asking_first():
+    result = _manual("""
+sent();
+ev('toggleAddMenu')();
+out.open = document.getElementById('add-menu')._cls.has('open');
+out.choices = document.getElementById('add-menu').children.map(b => b.textContent);
+ev('addChart')('3m');
+out.added = sent();
+out.closed = document.getElementById('add-menu')._cls.has('open');
+ev('removeChart')('v2');                  // 3 drawings and an indicator: asks
+ev('removeChart')('v1');                  // nothing of the viewer's: does not
+out.removed = sent();
+out.confirms = ctx.__confirms;
+""")
+    assert result["open"] is True
+    assert result["choices"] == [
+        "1m",
+        "3m",
+        "5m",
+        "15m",
+        "30m",
+        "1h",
+        "2h",
+        "4h",
+        "6h",
+        "8h",
+        "12h",
+        "1d",
+        "3d",
+        "1w",
+    ]
+    assert result["added"] == [{"type": "add_chart", "timeframe": "3m"}]
+    assert result["closed"] is False
+    assert result["removed"] == [
+        {"type": "remove_chart", "view": "v2"},
+        {"type": "remove_chart", "view": "v1"},
+    ]
+    assert result["confirms"] == ["Remove XAUUSD 15m with its 3 drawings and 1 indicator?"]
+
+
+def test_a_page_without_the_key_sends_nothing_and_says_why():
+    result = _manual("""
+tell({type: 'access', edit: false});
+sent();
+ev('manualPlay')();
+key('ArrowRight', 'ArrowRight', true);
+ev('addChart')('5m');
+ev('removeChart')('v2');
+out.sent = sent();
+out.looker = document.body._cls.has('looker');
+out.status = text('mb-status');
+""")
+    assert result["sent"] == []
+    assert result["looker"] is True
+    assert result["status"] == "This page only looks: open it with its key."
+
+
+def test_on_a_wide_screen_the_arrangement_is_the_backtests_and_charts_keep_their_frames():
+    result = _manual(
+        """
+// this browser kept an arrangement of its own for both shapes
+ctx.__store['atk.page.layout.v2'] = JSON.stringify(
+  {rows: {wide: [['v2', 'v1']], upright: [['v2'], ['v1']]}});
+out.wide = ev('rowsFor')('wide');
+out.upright = ev('rowsFor')('upright');
+sent();
+ev('saveSizes')();
+ev('arrangeReset')();
+out.sent = sent().map(m => m.type === 'sizes' ? {type: 'sizes', rows: m.sizes.rows.length,
+                                                  cells: Object.keys(m.sizes.cells)} : m);
+out.store = JSON.parse(ctx.__store['atk.page.layout.v2']).sizes || null;
+// the server adds a chart beside v1: only its frame is made
+const before = queryAll('iframe').slice();
+ctx.__layout.rows = [['v1', 'v3'], ['v2']];
+ctx.__layout.views.push({id: 'v3', title: 'XAUUSD 3m'});
+tell({type: 'layout_changed'});
+await new Promise(r => setTimeout(r, 20));
+out.frames = queryAll('iframe').length;
+out.kept = before.every(f => queryAll('iframe').includes(f));
+out.rows = ev('rowsNow');
+// and takes v2 off
+ctx.__layout.rows = [['v1', 'v3']];
+ctx.__layout.views = ctx.__layout.views.filter(v => v.id !== 'v2');
+tell({type: 'layout_changed'});
+await new Promise(r => setTimeout(r, 20));
+out.after = [ev('rowsNow'), queryAll('iframe').length];
+""",
+        extra=_STORAGE,
+    )
+    assert result["topLevelError"] is None
+    assert result["wide"] == [["v1"], ["v2"]]  # the backtest's, not the browser's
+    assert result["upright"] == [["v2"], ["v1"]]  # the phone's stays the browser's
+    assert result["sent"] == [
+        {"type": "sizes", "rows": 2, "cells": ["v1", "v2"]},
+        {"type": "arrange", "reset": True},
+    ]
+    assert result["store"] is None  # nothing written in the browser
+    assert result["frames"] == 3 and result["kept"] is True
+    assert result["rows"] == [["v1", "v3"], ["v2"]]
+    assert result["after"] == [[["v1", "v3"]], 3]
+
+
+# index.html — a chart of a manual backtest: its init, its candles, its keys
+
+_REPLAY_CHART = """
+ctx.__ts = [];
+ctx.LightweightCharts = autoStub('LightweightCharts', {createChart: () => {
+  const chart = makeChartStub();
+  const ts = chart.timeScale();
+  const calls = [];
+  ctx.__ts.push(calls);
+  ts.fitContent = () => calls.push(['fit']);
+  ts.scrollToRealTime = () => calls.push(['real']);
+  ts.applyOptions = o => calls.push(['spacing', o.barSpacing]);
+  ts.options = () => ({barSpacing: 9});
+  ts.setVisibleRange = r => calls.push(['range', r.from, r.to]);
+  return chart;
+}});
+"""
+
+_REPLAY_INIT = """
+ev('ws = {readyState: 1, send: m => globalThis.__sent.push(JSON.parse(m))}');
+const T = 1793714340;
+const bars = [];
+for (let i = 0; i < 10; i++) bars.push({time: T + i * 60, open: 3900 + i, high: 3902 + i,
+                                        low: 3899 + i, close: 3901 + i, volume: 100});
+const ema = {name: 'EMA(3)', data: bars.slice(0, 9).map(b => ({time: b.time, value: b.close})),
+             color: '#2962ff', overlay: true, pane: 0, lineWidth: 1, seriesType: 'line',
+             group: 'EMA(3)'};
+const init = (extra = {}) => ev('handleMsg')(Object.assign({type: 'init', title: 'XAUUSD 1m',
+  bars: bars.slice(), indicators: [ema], drawings: [], sourceTimeframe: '1m',
+  displayTimeframe: null, timeframes: ['1m', '3m'], serverReplay: true}, extra));
+const calls = () => ctx.__ts[ctx.__ts.length - 1];
+"""
+
+
+def test_a_replay_chart_opens_on_its_newest_candles_and_keeps_the_viewers_zoom():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init();
+out.first = calls().slice();
+out.replayButton = [document.getElementById('rp-btn').style.display,
+                    document.getElementById('rp-sep').style.display];
+const stub = mainChartStub();
+stub._state.logical = {from: 2, to: 6};                 // zoomed in, scrolled back
+stub._state.range = {from: T + 120, to: T + 360};
+init();
+out.back = calls().slice();
+mainChartStub()._state.logical = {from: 4, to: 9.4};    // the newest candle in sight
+mainChartStub()._state.range = {from: T + 240, to: T + 540};
+init();
+out.edge = calls().slice();
+init({serverReplay: false});                             // any other chart: fitted
+out.plain = calls().slice();
+""",
+        extra_globals=_REPLAY_CHART,
+    )
+    assert result["topLevelError"] is None
+    assert result["first"] == [["real"]]
+    assert result["replayButton"] == ["none", "none"]
+    assert result["back"] == [["spacing", 9], ["range", 1793714460, 1793714700]]
+    assert result["edge"] == [["spacing", 9], ["real"]]
+    assert result["plain"] == [["fit"]]
+
+
+def test_a_replay_chart_takes_its_candles_and_indicator_points_as_they_come():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init();
+const series = ev('mainSeries');
+const line = ev('indMeta')['EMA(3)'].series;
+const updates = () => series.update._calls.length;
+ev('handleMsg')({type: 'candles', clock: (T + 600) * 1000 + 30000,
+  bars: [{time: T + 540, open: 3909, high: 3912, low: 3908, close: 3911.5, volume: 100},
+         {time: T + 600, open: 3911, high: 3913, low: 3910.5, close: 3912, volume: 12}],
+  points: {'EMA(3)': [{time: T + 540, value: 3910.2}]}});
+out.bars = ev('allBars').length;
+out.last = ev('allBars').slice(-2).map(b => [b.time - T, b.close]);
+out.updates = updates();
+out.points = line.update._calls.map(p => [p.time - T, p.value]);
+out.legend = document.getElementById('oi-c').innerHTML.includes('3,912.00');
+ev('handleMsg')({type: 'candles', bars: [{time: T + 120, open: 1, high: 1, low: 1, close: 1}],
+                 points: {'EMA(3)': [{time: T + 60, value: 1}]}});      // older: not drawn
+out.after = [ev('allBars').length, updates(), line.update._calls.length,
+             ev('allBars')[2].close];
+out.countdown = (ev('venueDelta = 0'), ev('countdownNow')());
+""",
+        extra_globals=_REPLAY_CHART,
+    )
+    assert result["topLevelError"] is None
+    assert result["bars"] == 11
+    assert result["last"] == [[540, 3911.5], [600, 3912]]
+    assert result["updates"] == 2
+    assert result["points"] == [[540, 3910.2]]
+    assert result["legend"] is True
+    assert result["after"] == [11, 2, 1, 3903]
+    assert result["countdown"] is None  # the replay's clock is not the feed's
+
+
+def test_a_replay_chart_answers_each_update_at_the_next_frame_drawn_or_not():
+    """The server holds a chart's next update until the page answers the last one, so
+    a page slower than the replay gets the newest state instead of a backlog."""
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init();
+await new Promise(r => setTimeout(r, 5));
+ctx.__sent.length = 0;
+ev('handleMsg')({type: 'candles', clock: (T + 600) * 1000,
+  bars: [{time: T + 600, open: 3911, high: 3913, low: 3910.5, close: 3912, volume: 12}],
+  points: {}});
+out.at_once = ctx.__sent.slice();                     // not before the frame
+await new Promise(r => setTimeout(r, 5));
+out.after_frame = ctx.__sent.splice(0);
+ev('handleMsg')({type: 'candles', bars: [{time: T + 120, open: 1, high: 1, low: 1, close: 1}],
+                 points: {}});                        // older: nothing drawn, still answered
+ev('handleMsg')({type: 'add_drawing', drawing: {type: 'hline', id: 'h1', price: 3905}});
+await new Promise(r => setTimeout(r, 5));
+out.older = ctx.__sent.splice(0);
+""",
+        extra_globals=_REPLAY_CHART,
+    )
+    assert result["topLevelError"] is None
+    assert result["at_once"] == []
+    assert result["after_frame"] == [{"type": "ack"}]
+    assert result["older"] == [{"type": "ack"}]  # one: a drawing is not answered
+
+
+def test_the_page_answers_each_replay_state_at_the_next_frame():
+    result = _manual("""
+await new Promise(r => setTimeout(r, 5));
+sent();
+tell(Object.assign({}, STATE, {clock: STATE.clock + 60000}));
+out.at_once = sent();
+await new Promise(r => setTimeout(r, 5));
+out.after_frame = sent();
+out.clock = text('mb-clock');
+tell({type: 'layout_changed'});
+await new Promise(r => setTimeout(r, 25));
+out.layout = sent().filter(m => m.type === 'ack');
+""")
+    assert result["topLevelError"] is None
+    assert result["at_once"] == []
+    assert result["after_frame"] == [{"type": "ack"}]
+    assert result["clock"] == "Tue 2026-11-03 14:08:12"
+    assert result["layout"] == []
+
+
+def test_clear_tells_the_server_of_the_viewers_drawings_only():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init({drawings: [
+  {type: 'trendline', id: 'tline_1', time1: T, price1: 1, time2: T + 60, price2: 2,
+   source: 'user'},
+  {type: 'box', id: 'zone', time1: T, price1: 1, time2: T + 60, price2: 2, locked: false,
+   source: 'server'}]});
+ctx.__sent.length = 0;
+ev('clearDrawings')();
+out.sent = ctx.__sent.slice();
+out.left = Object.keys(ev('drawings'));
+""",
+        extra_globals=_REPLAY_CHART,
+    )
+    assert result["sent"] == [{"type": "drawing_deleted", "id": "tline_1"}]
+    assert result["left"] == []
+
+
+def test_in_a_page_a_replay_chart_passes_space_and_shift_right_to_the_page():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init();
+ctx.__toParent.length = 0;
+const key = (code, k, shift = false, target = document.body) =>
+  fire('keydown', target, {code, key: k, shiftKey: shift, preventDefault() {}});
+key('Space', ' ');
+key('ArrowRight', 'ArrowRight', true);
+key('Space', ' ', false, {tagName: 'INPUT'});
+out.toPage = ctx.__toParent.filter(m => m.t === 'replay-key');
+init({serverReplay: false});
+ctx.__toParent.length = 0;
+key('Space', ' ');
+out.plain = ctx.__toParent.filter(m => m.t === 'replay-key');
+""",
+        extra_globals=_REPLAY_CHART + _EMBED.replace("view=v2", "view=v1"),
+    )
+    assert result["topLevelError"] is None
+    assert result["toPage"] == [
+        {"view": "v1", "t": "replay-key", "key": "play"},
+        {"view": "v1", "t": "replay-key", "key": "step"},
+    ]
+    assert result["plain"] == []
