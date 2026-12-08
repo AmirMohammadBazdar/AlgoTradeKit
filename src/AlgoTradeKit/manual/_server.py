@@ -1,0 +1,558 @@
+"""
+AlgoTradeKit.manual._server
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+The manual backtest's server (v1.4.0): the panel, and every open backtest's
+charts and report, on one port::
+
+    /                        the panel                          socket  /ws
+    /s/<id>/                 a backtest's chart page (ChartPage's frame)
+    /s/<id>/view?view=v1     one of its charts                  socket  /s/<id>/ws?view=v1
+    /s/<id>/layout           its layout
+    /s/<id>/report/          its report                         socket  /s/<id>/report/ws
+
+The chart and report pages open ``ws`` beside their own address, so they work
+here as they do at the root of their own servers.
+
+**Every socket has an outbox of its own.**  A message for several pages is only
+queued, once per socket, and one writer per socket sends them in order: a slow
+phone never holds the other pages back.  A socket that falls behind — a message
+waiting ``LAG_LIMIT_S``, an outbox over ``BACKLOG_BYTES``, a send hanging
+``SEND_TIMEOUT_S`` — is closed (code 1013), and its page connects again and gets
+the whole state.  uvicorn's own keepalive ping is off: under uvicorn 0.27
+(websockets' older protocol) it is a second writer on the socket, and two
+writers on a full socket fail inside websockets.  A heartbeat goes through the
+outbox instead, every ``HEARTBEAT_S``; the pages ignore it.
+
+A page of a backtest that is not open is served, and its socket is closed at
+once: the page tries again every 2 s, as every page does, and fills in when the
+backtest is opened in the panel.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import collections
+import json
+import logging
+import re
+import threading
+import time
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+import uvicorn
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+
+from ..report import _server as _report_server
+from ..visual import server as _visual_server
+from ..visual.server import _find_free_port, _marked, _may_edit
+
+log = logging.getLogger("algotradekit.manual.server")
+
+STATIC_DIR = Path(__file__).parent / "static"
+
+#: A heartbeat through each outbox this often (the pages ignore it).
+HEARTBEAT_S = 10.0
+#: One message may take this long to leave.
+SEND_TIMEOUT_S = 60.0
+#: A message that waited this long in an outbox closes its socket.
+LAG_LIMIT_S = 90.0
+#: An outbox larger than this closes its socket.
+BACKLOG_BYTES = 64 << 20
+#: A close that hangs is given up after this long.
+CLOSE_TIMEOUT_S = 5.0
+#: The code a socket is closed with: «try again later».
+CLOSE_CODE = 1013
+#: Seconds uvicorn may spend closing live connections before it stops anyway.
+_SHUTDOWN_GRACE = 2
+#: The first port tried when none is given (charts take 8700 on, reports 8800 on).
+FIRST_PORT = 8600
+#: A backtest's address, ``/s/<id>/``: eight lower-case letters and digits.
+ID_PATTERN = re.compile(r"^[a-z0-9]{8}$")
+
+PANEL = ("panel",)
+_HEARTBEAT = json.dumps({"type": "heartbeat"})
+NOT_FOUND = "No backtest here — the panel at / lists them."
+_NOT_FOUND_PAGE = (
+    "<!DOCTYPE html><html><head><meta charset='utf-8'><title>AlgoTradeKit</title></head>"
+    "<body style='background:#0d1117;color:#e6edf3;font-family:system-ui,sans-serif;"
+    "padding:32px'><p>" + NOT_FOUND + "</p><p><a href='/' style='color:#58a6ff'>"
+    "The panel</a></p></body></html>"
+)
+
+
+def chart_channel(bid: str, view: str) -> tuple:
+    return ("chart", bid, view)
+
+
+def report_channel(bid: str) -> tuple:
+    return ("report", bid)
+
+
+# ---------------------------------------------------------------------------
+# One socket's outbox
+# ---------------------------------------------------------------------------
+
+
+class Peer:
+    """A browser socket's outbox: :meth:`put` never waits; one writer sends the
+    messages in order.  Everything here runs on the server's loop."""
+
+    def __init__(self, websocket: Any, where: str) -> None:
+        self.ws = websocket
+        self.where = where
+        self.queue: collections.deque[tuple[float, str]] = collections.deque()
+        self.size = 0
+        self.dead = False
+        self._wake = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        self._writer = loop.create_task(self._write())
+        self._beat = loop.create_task(self._heartbeat())
+
+    def put(self, text: str) -> None:
+        if self.dead:
+            return
+        self.queue.append((time.monotonic(), text))
+        self.size += len(text)
+        if self.size > BACKLOG_BYTES:
+            self.kill(f"{len(self.queue)} messages ({self.size / 1e6:.1f} MB) waiting")
+            return
+        self._wake.set()
+
+    async def _write(self) -> None:
+        try:
+            while not self.dead:
+                if not self.queue:
+                    self._wake.clear()
+                    await self._wake.wait()
+                    continue
+                born, text = self.queue[0]
+                waited = time.monotonic() - born
+                if waited > LAG_LIMIT_S:
+                    self.kill(f"a message waited {waited:.0f} s")
+                    return
+                try:
+                    await asyncio.wait_for(self.ws.send_text(text), SEND_TIMEOUT_S)
+                except asyncio.TimeoutError:
+                    self.kill(f"a send hung {SEND_TIMEOUT_S:g} s")
+                    return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    self.kill(f"a send failed ({type(exc).__name__})")
+                    return
+                if self.queue and self.queue[0][1] is text:
+                    self.queue.popleft()
+                    self.size -= len(text)
+        except asyncio.CancelledError:
+            pass
+
+    async def _heartbeat(self) -> None:
+        try:
+            while not self.dead:
+                await asyncio.sleep(HEARTBEAT_S)
+                self.put(_HEARTBEAT)
+        except asyncio.CancelledError:
+            pass
+
+    def kill(self, why: str) -> None:
+        """Close the socket: its page connects again and gets the whole state."""
+        if self.dead:
+            return
+        self.dead = True
+        self.queue.clear()
+        self.size = 0
+        self._beat.cancel()
+        log.info("%s: socket closed — %s", self.where, why)
+        asyncio.get_running_loop().create_task(self._close())
+
+    async def _close(self) -> None:
+        try:
+            await asyncio.wait_for(self.ws.close(code=CLOSE_CODE), CLOSE_TIMEOUT_S)
+        except (Exception, asyncio.CancelledError):
+            pass
+
+    def stop(self) -> None:
+        """The socket is gone: end its tasks."""
+        self.dead = True
+        self.queue.clear()
+        self.size = 0
+        for task in (self._writer, self._beat):
+            if not task.done():
+                task.cancel()
+
+
+# ---------------------------------------------------------------------------
+# A chart under a backtest's address
+# ---------------------------------------------------------------------------
+
+
+class ChartView:
+    """
+    Stands in for a chart's own server while the chart is shown under a
+    backtest's address, as ``ChartPage``'s view proxy does: a chart talks to its
+    server through ``send``, ``on_message`` and ``_last_init``, so every chart
+    method works unchanged.
+    """
+
+    def __init__(self, server: ManualServer, bid: str, view_id: str) -> None:
+        self._server = server
+        self._bid = bid
+        self._view_id = view_id
+        self._channel = chart_channel(bid, view_id)
+        self.on_message = None
+        self.clock = None
+
+    @property
+    def _last_init(self) -> dict | None:
+        return self.__dict__.get("_view_init")
+
+    @_last_init.setter
+    def _last_init(self, message: dict | None) -> None:
+        # A chart refreshes this copy after every change (Chart._refresh_init_cache):
+        # it is what a page that connects is sent.
+        self.__dict__["_view_init"] = message
+        if message is not None:
+            self._server.keep(self._channel, "init", message)
+
+    def send(self, message: dict) -> None:
+        if message.get("type") == "init":
+            self.__dict__["_view_init"] = message
+        self._server.send(self._channel, message)
+
+    def start(self, open_browser: bool = True) -> None:  # pragma: no cover
+        """Nothing: the manual backtest owns the server."""
+
+    def stop(self) -> None:  # pragma: no cover
+        """Nothing: the manual backtest owns the server."""
+
+    @property
+    def display_host(self) -> str:
+        return self._server.display_host
+
+    @property
+    def port(self) -> int:
+        return self._server.port
+
+    @property
+    def url(self) -> str:
+        return f"{self._server.url}/s/{self._bid}/view?view={self._view_id}"
+
+
+# ---------------------------------------------------------------------------
+# The server
+# ---------------------------------------------------------------------------
+
+
+class ManualServer:
+    """
+    The manual backtest's one port.  *owner* (``ManualBacktest``) answers what the
+    pages ask: the panel's first messages and its requests, whether a backtest
+    exists and is open, a chart's handler and its clock, a backtest's layout.
+    """
+
+    def __init__(self, owner: Any, *, host: str = "127.0.0.1", port: int = 0) -> None:
+        self._owner = owner
+        self.host = host
+        self.port = port or _find_free_port(start=FIRST_PORT, host=host)
+        self._loop: asyncio.AbstractEventLoop | None = None
+        self._thread: threading.Thread | None = None
+        self._uvicorn: uvicorn.Server | None = None
+        self._lock = threading.Lock()
+        # channel → its sockets' outboxes; touched on the loop only
+        self._peers: dict[tuple, set[Peer]] = {}
+        # channel → what a socket that connects is sent first: init / navigate / report
+        self._kept: dict[tuple, dict[str, dict]] = {}
+        self._app = self._build_app()
+
+    # ── the routes ────────────────────────────────────────────────────────
+
+    def _build_app(self) -> FastAPI:
+        app = FastAPI(docs_url=None, redoc_url=None)
+        owner = self._owner
+
+        @app.get("/", response_class=HTMLResponse)
+        async def panel():
+            return HTMLResponse((STATIC_DIR / "panel.html").read_text(encoding="utf-8"))
+
+        @app.get("/s/{bid}")
+        async def charts_no_slash(bid: str, request: Request):
+            return _slash(request, f"/s/{bid}/")
+
+        @app.get("/s/{bid}/", response_class=HTMLResponse)
+        async def charts(bid: str):
+            if not owner._known(bid):
+                return HTMLResponse(_NOT_FOUND_PAGE, status_code=404)
+            page = _visual_server.STATIC_DIR / "page.html"
+            return HTMLResponse(page.read_text(encoding="utf-8"))
+
+        @app.get("/s/{bid}/view", response_class=HTMLResponse)
+        async def chart(bid: str):
+            if not owner._known(bid):
+                return HTMLResponse(_NOT_FOUND_PAGE, status_code=404)
+            page = _visual_server.STATIC_DIR / "index.html"
+            return HTMLResponse(page.read_text(encoding="utf-8"))
+
+        @app.get("/s/{bid}/layout")
+        async def layout(bid: str):
+            payload = owner._layout(bid)
+            if payload is None:
+                return JSONResponse({"error": NOT_FOUND}, status_code=404)
+            return JSONResponse(payload)
+
+        @app.get("/s/{bid}/report")
+        async def report_no_slash(bid: str, request: Request):
+            return _slash(request, f"/s/{bid}/report/")
+
+        @app.get("/s/{bid}/report/", response_class=HTMLResponse)
+        async def report(bid: str):
+            if not owner._known(bid):
+                return HTMLResponse(_NOT_FOUND_PAGE, status_code=404)
+            page = _report_server.STATIC_DIR / "report.html"
+            return HTMLResponse(page.read_text(encoding="utf-8"))
+
+        @app.websocket("/ws")
+        async def panel_socket(websocket: WebSocket):
+            editor = _may_edit(owner.key, websocket.query_params.get("key"))
+            await websocket.accept()
+            peer = Peer(websocket, f"panel ← {_client(websocket)}")
+
+            def reply(message: dict) -> None:
+                self._call(peer.put, json.dumps(message))
+
+            for message in owner._panel_first(editor):
+                peer.put(json.dumps(message))
+            self._join(PANEL, peer)
+            try:
+                while True:
+                    raw = await websocket.receive_text()
+                    try:
+                        owner._panel_message(_marked(raw, editor), reply)
+                    except Exception:
+                        pass
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+            finally:
+                self._leave(PANEL, peer)
+
+        @app.websocket("/s/{bid}/ws")
+        async def chart_socket(websocket: WebSocket, bid: str):
+            view = websocket.query_params.get("view") or "v1"
+            await websocket.accept()
+            target = owner._chart_target(bid, view)
+            if target is None:  # not open: the page tries again in 2 s
+                await websocket.close(code=CLOSE_CODE)
+                return
+            handler, clock = target
+            editor = _may_edit(owner.key, websocket.query_params.get("key"))
+            channel = chart_channel(bid, view)
+            peer = Peer(websocket, f"{bid} {view} ← {_client(websocket)}")
+            with self._lock:
+                kept = dict(self._kept.get(channel, {}))
+            for name in ("init", "navigate"):
+                if name in kept:
+                    peer.put(json.dumps(kept[name]))
+            peer.put(json.dumps({"type": "access", "edit": editor}))
+            fresh = _fresh(clock)
+            if fresh is not None:
+                peer.put(json.dumps(fresh))
+            self._join(channel, peer)
+            try:
+                while True:
+                    raw = await websocket.receive_text()
+                    try:
+                        handler(_marked(raw, editor))
+                    except Exception:
+                        pass
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+            finally:
+                self._leave(channel, peer)
+
+        @app.websocket("/s/{bid}/report/ws")
+        async def report_socket(websocket: WebSocket, bid: str):
+            await websocket.accept()
+            if not owner._is_open(bid):
+                await websocket.close(code=CLOSE_CODE)
+                return
+            channel = report_channel(bid)
+            peer = Peer(websocket, f"{bid} report ← {_client(websocket)}")
+            with self._lock:
+                kept = self._kept.get(channel, {}).get("report")
+            if kept is not None:
+                peer.put(json.dumps(kept))
+            self._join(channel, peer)
+            try:
+                while True:
+                    await websocket.receive_text()  # the report has nothing to ask yet
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+            finally:
+                self._leave(channel, peer)
+
+        return app
+
+    # ── sockets ───────────────────────────────────────────────────────────
+
+    def _join(self, channel: tuple, peer: Peer) -> None:
+        self._peers.setdefault(channel, set()).add(peer)
+
+    def _leave(self, channel: tuple, peer: Peer) -> None:
+        peers = self._peers.get(channel)
+        if peers is not None:
+            peers.discard(peer)
+            if not peers:
+                del self._peers[channel]
+        peer.stop()
+
+    def _fanout(self, channel: tuple, text: str) -> None:
+        for peer in list(self._peers.get(channel, ())):
+            peer.put(text)
+
+    def _call(self, fn: Callable[..., Any], *args: Any) -> None:
+        """Run *fn(\\*args)* on the loop, from any thread; nothing once it has stopped."""
+        loop = self._loop
+        if loop is None or loop.is_closed():
+            return
+        try:
+            loop.call_soon_threadsafe(fn, *args)
+        except RuntimeError:  # the loop closed between the check and the call
+            pass
+
+    # ── sending (any thread) ──────────────────────────────────────────────
+
+    def send(self, channel: tuple, message: dict) -> None:
+        """Send *message* to every page on *channel*; an ``init``, a
+        ``navigate_to_candle`` and a ``report_data`` are kept for the pages that
+        connect later."""
+        kind = message.get("type")
+        if kind == "init":
+            self.keep(channel, "init", message)
+        elif kind == "navigate_to_candle":
+            self.keep(channel, "navigate", message)
+        elif kind == "report_data":
+            self.keep(channel, "report", message)
+        self._call(self._fanout, channel, json.dumps(message))
+
+    def keep(self, channel: tuple, name: str, message: dict) -> None:
+        """What a page that connects to *channel* is sent first (an init clears a
+        kept navigate, as the chart servers do)."""
+        with self._lock:
+            kept = self._kept.setdefault(channel, {})
+            kept[name] = message
+            if name == "init":
+                kept.pop("navigate", None)
+
+    def close_backtest(self, bid: str) -> None:
+        """A backtest closed (deleted): forget what its pages are sent, and close
+        their sockets — they try again, and find it gone."""
+        with self._lock:
+            for channel in [c for c in self._kept if len(c) > 1 and c[1] == bid]:
+                del self._kept[channel]
+        self._call(self._kill_backtest, bid)
+
+    def _kill_backtest(self, bid: str) -> None:
+        for channel, peers in list(self._peers.items()):
+            if len(channel) > 1 and channel[1] == bid:
+                for peer in list(peers):
+                    peer.kill("the backtest was closed")
+
+    # ── lifecycle ─────────────────────────────────────────────────────────
+
+    def start(self) -> None:
+        """Serve, on a daemon thread of its own."""
+        ready = threading.Event()
+
+        def run() -> None:
+            loop = asyncio.new_event_loop()
+            self._loop = loop
+            asyncio.set_event_loop(loop)
+            config = uvicorn.Config(
+                self._app,
+                host=self.host,
+                port=self.port,
+                loop="asyncio",
+                log_level="warning",
+                timeout_graceful_shutdown=_SHUTDOWN_GRACE,
+                # One writer per socket (the module's docstring): no keepalive ping
+                ws_ping_interval=None,
+                ws_ping_timeout=None,
+            )
+            server = uvicorn.Server(config)
+            self._uvicorn = server
+            original = server.startup
+
+            async def startup(sockets=None):
+                await original(sockets)
+                ready.set()
+
+            server.startup = startup
+            try:
+                loop.run_until_complete(server.serve())
+            finally:
+                try:
+                    loop.run_until_complete(loop.shutdown_asyncgens())
+                finally:
+                    loop.close()
+
+        self._thread = threading.Thread(target=run, name="manual-backtest-server", daemon=True)
+        self._thread.start()
+        deadline = time.monotonic() + 10
+        while not ready.wait(timeout=0.1):
+            # uvicorn ends its thread when it cannot bind (the port is taken)
+            if not self._thread.is_alive() or time.monotonic() > deadline:
+                raise RuntimeError(
+                    f"The manual backtest's server did not start on {self.host}:{self.port} "
+                    "(is the port in use?)."
+                )
+        log.info("manual backtest server → %s (bound to %s)", self.url, self.host)
+
+    def __del__(self) -> None:
+        # A server made and never started still holds its port's reservation
+        try:
+            _visual_server._reserved_ports.discard(self.port)
+        except Exception:  # pragma: no cover - interpreter shutdown
+            pass
+
+    def stop(self) -> None:
+        _visual_server._reserved_ports.discard(self.port)
+        if self._uvicorn is not None:
+            self._uvicorn.should_exit = True
+        thread = self._thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=5)
+        self._loop = None
+        self._uvicorn = None
+
+    @property
+    def display_host(self) -> str:
+        """A bind-to-all address is not a destination: the loopback is shown."""
+        return "127.0.0.1" if self.host in ("0.0.0.0", "::") else self.host
+
+    @property
+    def url(self) -> str:
+        return f"http://{self.display_host}:{self.port}"
+
+
+def _slash(request: Request, path: str) -> RedirectResponse:
+    """The same address with its trailing slash: the page's own relative addresses
+    (``layout``, ``view?…``, ``ws``) need it."""
+    query = request.url.query
+    return RedirectResponse(path + (f"?{query}" if query else ""), status_code=307)
+
+
+def _client(websocket: Any) -> str:
+    client = getattr(websocket, "client", None)
+    return f"{client.host}:{client.port}" if client else "?"
+
+
+def _fresh(clock: Callable[[], dict | None] | None) -> dict | None:
+    """A chart's clock message now, made for this socket (a kept copy would be stale)."""
+    if clock is None:
+        return None
+    try:
+        return clock()
+    except Exception:
+        return None
