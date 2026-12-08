@@ -395,6 +395,33 @@ class TestBuildReportPayload:
         json_str = json.dumps(payload)
         assert "NaN" not in json_str
 
+    def test_no_losing_trade_is_strict_json(self):
+        """v1.4.0: with no losing trade -- and with no trade at all -- the profit
+        factor is inf, which JSON has no word for.  Python wrote it as Infinity, the
+        page's JSON.parse refused the whole message, and the report stayed on
+        «Loading report data…».  A number that is not finite goes as null."""
+        import json
+
+        from AlgoTradeKit.report._builder import (
+            build_combined_report_payload,
+            build_report_payload,
+        )
+        from AlgoTradeKit.simulate._config import SimulateConfig
+        from AlgoTradeKit.simulate._report import build_report
+
+        cfg = SimulateConfig(symbol="btcusdt", leverage=10)
+        winners = [_make_minimal_closed_trade(trade_id=i) for i in range(2)]
+        for trades in ([], winners):
+            report = build_report(trades, [], _make_minimal_balance_history(10), cfg)
+            assert report.profit_factor == float("inf")
+            payload = build_report_payload(report)
+            json.dumps(payload, allow_nan=False)  # raises on NaN or Infinity
+            assert payload["summary"]["profit_factor"] is None
+            combined = build_combined_report_payload({"one": report})
+            json.dumps(combined, allow_nan=False)
+            assert combined["summary"]["profit_factor"] is None
+            assert combined["pairs"][0]["profit_factor"] is None
+
     def test_config_summary_present(self):
         from AlgoTradeKit.report._builder import build_report_payload
         report = self._make_report()
