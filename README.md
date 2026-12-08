@@ -29,6 +29,7 @@ python examples/09_other_backends.py           # Discord, e-mail, a webhook (the
 python examples/10_chart_edits.py              # edits on the chart reach a paper strategy
 python examples/11_symbols_and_ticks.py        # a venue's symbols, candles by time, ticks
 python examples/12_manual_session.py           # a manual backtest traded by a script, kept in a folder
+python examples/13_manual_backtest.py          # a manual backtest's panel: one address, its charts and report
 ```
 
 > **v1.3.1** — prices in each symbol's own decimals, the pointer's price on the
