@@ -4990,7 +4990,10 @@ function wsConnect(){
   if(viewId) wsQuery.set('view', viewId);
   if(editKey) wsQuery.set('key', editKey);
   const query = wsQuery.toString();
-  ws=new WebSocket(`ws://${location.host}/ws${query ? '?' + query : ''}`);
+  // v1.4.0: the socket is `ws` beside this page's own address, so the page works under
+  // a path (a manual backtest's /s/<id>/) as at a server's root: / and /view → /ws.
+  const base = (location.pathname || '/').replace(/[^/]*$/, '');
+  ws=new WebSocket(`ws://${location.host}${base}ws${query ? '?' + query : ''}`);
   ws.onopen=()=>{ dot.className='live'; lbl.textContent='Live'; };
   ws.onclose=()=>{ dot.className=''; lbl.textContent='Disconnected';
     clearTimeout(retryTimer); retryTimer=setTimeout(wsConnect,2000); };
