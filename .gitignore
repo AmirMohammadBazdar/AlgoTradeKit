@@ -216,3 +216,6 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# The manual backtest's folders (v1.4.0): a demo run inside the repository
+manual_backtests/
