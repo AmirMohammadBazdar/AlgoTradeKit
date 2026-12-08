@@ -11,7 +11,8 @@ AlgoTradeKit.manual._backtest
 ``run()`` prints one address: the panel.  It lists the venue's symbols and the
 saved backtests; it makes a new backtest, and opens, extends, renames and
 deletes the saved ones.  Each open backtest's chart page and its report are on
-the same port, under its own address (``_server``).
+the same port, under its own address (``_server``); its charts move with its
+replay, a clock of its own in Python (``_replay``).
 
 The backtests are folders — ``ManualSession``'s — in ``manual_backtests/`` beside
 the script, with the candles and ticks they share in ``manual_backtests/_data/``
@@ -48,9 +49,17 @@ from ..data._download import DAY_MS, is_final, is_metatrader, month_spans, safe_
 from ..report import build_report_payload
 from ..simulate import SIZE_LOTS, SIZE_RISK_MONEY, SIZE_RISK_PERCENT, SIZE_VALUE
 from ..strategy import BaseStrategy
-from ..visual import Chart
+from ._charts import TIMEFRAMES, Candles
 from ._journal import JOURNAL_FILE, SESSION_FILE, read_json, read_lines, write_json
-from ._server import ID_PATTERN, PANEL, ChartView, ManualServer, chart_channel, report_channel
+from ._replay import CHARTS_FILE, LOOK_ONLY, Replay, _view_number
+from ._server import (
+    ID_PATTERN,
+    PANEL,
+    ManualServer,
+    chart_channel,
+    page_channel,
+    report_channel,
+)
 from ._session import TICKS_CANDLES, TICKS_VENUE, ManualSession, journal_state
 from ._symbols import PREFERRED_MAX, SymbolBook
 
@@ -61,19 +70,14 @@ HISTORY_DAYS = 30
 BALANCE = 10_000.0
 LEVERAGE_METATRADER = 100.0
 LEVERAGE_EXCHANGE = 1.0
-#: The most candles a chart keeps in the browser (about two weeks of 1m).
-CANDLE_LIMIT = 20_000
 #: A backtest's name: at most this many characters.
 NAME_MAX = 120
 #: After a close or a go-back the report (and the list) follow this much later.
 REPORT_DELAY_S = 0.5
 #: The finished jobs the panel still shows.
 JOBS_KEPT = 10
-#: What a page without the key is told when it asks for a change.
-LOOK_ONLY = "This page only looks: open it with its key."
 SIZE_MODES = (SIZE_LOTS, SIZE_RISK_PERCENT, SIZE_RISK_MONEY, SIZE_VALUE)
 
-_MIN = 60_000
 #: Every trade server's clock is within this of UTC: the latest «today» a venue has.
 _AHEAD_MS = 14 * 3_600_000
 _BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
@@ -245,11 +249,18 @@ class ManualBacktest:
             return bid in self._open
 
     def _chart_target(self, bid: str, view: str) -> tuple | None:
+        """A chart's handler (its messages go to the replay's thread) and its
+        clock (none: the replay's charts have no countdown)."""
         with self._lock:
             backtest = self._open.get(bid)
-        if backtest is None or view != "v1":
-            return None
-        return backtest.chart._handle_browser_message, backtest.chart._clock_message
+        handler = backtest.replay.chart_target(view) if backtest is not None else None
+        return None if handler is None else (handler, None)
+
+    def _page_handler(self, bid: str) -> Callable[[dict, Callable[[dict], None]], None] | None:
+        """The chart page's replay bar: its requests go to the replay's thread."""
+        with self._lock:
+            backtest = self._open.get(bid)
+        return backtest.replay.page_message if backtest is not None else None
 
     def _layout(self, bid: str) -> dict | None:
         with self._lock:
@@ -264,7 +275,7 @@ class ManualBacktest:
             symbol = read_json(self.folder / name / SESSION_FILE)["symbol"]
         except (OSError, ValueError, KeyError, TypeError):
             return None
-        return _layout(name, f"{symbol} 1m")
+        return _layout(name, symbol, _saved_charts(self.folder / name))
 
     # ------------------------------------------------------------------
     # The panel's messages (one at a time, on their own thread)
@@ -624,29 +635,18 @@ class ManualBacktest:
             bid = _new_id(taken)
         session._update_settings(id=bid, opened=int(time.time() * 1000))
 
-        chart = Chart(
-            title=f"{symbol} 1m",
-            price_precision=int(settings["symbol_info"]["digits"]),
-            candle_count_limit=CANDLE_LIMIT,
-            source_timeframe="1m",
-            edit_key=self.key,
-        )
-        # Closed candles only, up to where the replay stands: the start, for a new one
-        shown = candles[candles["timestamp"] <= session.clock - _MIN + 1]
-        if not shown.empty:
-            chart.set_data(shown.reset_index(drop=True))
-        view = ChartView(self._server, bid, "v1")
-        view.on_message = chart._handle_browser_message
-        chart._server = view
-        chart._shown = True
-        chart._send_init()
-
-        backtest = _Open(self, bid, session, chart)
+        # The charts, made at where the replay stands (closed candles, and the
+        # ticks of a minute begun): as charts.json keeps them, one 1m chart without it
+        job.progress(f"{symbol}: the charts")
+        replay = Replay(self, bid, session, Candles(candles))
+        replay.build()
+        backtest = _Open(self, bid, session, replay)
         with self._lock:
             self._open[bid] = backtest
             self._ids[bid] = name
         session._listen(backtest.changed)
         backtest.push_report()
+        replay.start()
         if session.mismatches:
             more = (
                 f" (and {len(session.mismatches) - 1} more)" if len(session.mismatches) > 1 else ""
@@ -710,6 +710,19 @@ class ManualBacktest:
                 "1m",
                 cache_dir=cache,
             )
+        if backtest is not None:  # the replay goes on into the added days
+            first = (
+                int(settings["start_ms"]) - int(settings.get("history_days", HISTORY_DAYS)) * DAY_MS
+            )
+            frames = [
+                candles_between(
+                    self.broker, symbol, max(m_start, first), m_end, "1m", cache_dir=cache
+                )
+                for _, m_start, m_end in month_spans(first, new_end)
+            ]
+            full = [f for f in frames if not f.empty]
+            if full:
+                backtest.replay.post("extended", Candles(pd.concat(full, ignore_index=True)))
         job.text = f"It now ends on {_date(new_end)}."
         job.done = job.total
 
@@ -742,7 +755,13 @@ class ManualBacktest:
                     os.rename(path, target)
                     session._move(target)
                 # its pages: the new name on the chart page and on the report
-                self._server.send(chart_channel(backtest.bid, "v1"), {"type": "layout_changed"})
+                backtest.replay.post("renamed")
+                self._server.send(page_channel(backtest.bid), {"type": "layout_changed"})
+                for row in backtest.replay.layout()["rows"]:
+                    for vid in row:
+                        self._server.send(
+                            chart_channel(backtest.bid, vid), {"type": "layout_changed"}
+                        )
                 backtest.push_report()
         finally:
             with self._lock:
@@ -772,6 +791,54 @@ class ManualBacktest:
                 self._busy.pop(name, None)
         self._send_list()
 
+    # ------------------------------------------------------------------
+    # For the replays (``_replay``)
+    # ------------------------------------------------------------------
+
+    def _queue_ticks(self, replay: Replay, day: int) -> None:
+        """The venue's ticks of *day* for an open backtest's replay, fetched as a
+        job (one at a time, as every download); the replay is told when done."""
+        session = replay.session
+        settings = session.settings
+        symbol = settings["symbol"]
+        start, end = int(settings["start_ms"]), int(settings["end_ms"])
+        title = f"{symbol}: ticks {_date(day)}, for the replay"
+
+        def run(job: _Job) -> None:
+            error = None
+            try:
+                job.progress(title)
+                ticks_between(
+                    session._broker,
+                    symbol,
+                    max(day, start),
+                    min(day + DAY_MS - 1, end),
+                    source=TICKS_VENUE,
+                    spread=float(settings["spread"]),
+                    venue_ask=bool(settings.get("venue_ask")),
+                    cache_dir=session._cache_dir,
+                )
+                job.text = "Ready."
+            except Exception as exc:
+                error = _words(exc)
+                raise
+            finally:
+                replay.post("ticks_done", day, error)
+
+        self._enqueue("ticks", title, None, run)
+
+    def _after_pause(self, replay: Replay) -> None:
+        """The replay paused or was moved: the report and the list follow."""
+        with self._lock:
+            backtest = self._open.get(replay.bid)
+        if backtest is None or backtest.replay is not replay:
+            return
+        try:
+            backtest.push_report()
+        except Exception as exc:
+            log.warning("manual backtest %s: the report: %s", backtest.name, exc)
+        self._send_list()
+
     def _folder_of(self, name: str) -> Path:
         if not name or name.startswith(("_", ".")) or _BAD_NAME.search(name):
             raise _Refused(f"No backtest «{name}» here.")
@@ -787,13 +854,14 @@ class ManualBacktest:
 
 
 class _Open:
-    """An open backtest: its session, its chart, and what its pages are sent."""
+    """An open backtest: its session, its replay (the clock and the charts), and
+    what its pages are sent."""
 
-    def __init__(self, owner: ManualBacktest, bid: str, session: ManualSession, chart: Chart):
+    def __init__(self, owner: ManualBacktest, bid: str, session: ManualSession, replay: Replay):
         self.owner = owner
         self.bid = bid
         self.session = session
-        self.chart = chart
+        self.replay = replay
         self._timer: threading.Timer | None = None
         self._timer_lock = threading.Lock()
         self._stopped = False
@@ -803,7 +871,7 @@ class _Open:
         return self.session.name
 
     def layout(self) -> dict:
-        return _layout(self.session.name, self.chart.title)
+        return self.replay.layout()
 
     def push_report(self) -> None:
         payload = build_report_payload(self.session.report())
@@ -837,6 +905,7 @@ class _Open:
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
+        self.replay.stop()
         self.session.save()
 
     def row(self) -> dict:
@@ -1007,15 +1076,42 @@ def _row(
     }
 
 
-def _layout(name: str, chart_title: str) -> dict:
-    """The chart page's layout (``ChartPage``'s shape): one chart in this release."""
+def _saved_charts(path: Path) -> dict:
+    """A closed backtest's ``charts.json``, or nothing."""
+    try:
+        doc = read_json(path / CHARTS_FILE)
+    except (OSError, ValueError):
+        return {}
+    return doc if isinstance(doc, dict) else {}
+
+
+def _layout(name: str, symbol: str, doc: dict) -> dict:
+    """The chart page's layout (``ChartPage``'s shape) of a backtest that is not
+    open: its charts as ``charts.json`` keeps them, one 1m chart without it."""
+    charts = {
+        vid: spec["timeframe"]
+        for vid, spec in (doc.get("charts") or {}).items()
+        if isinstance(spec, dict) and spec.get("timeframe") in TIMEFRAMES
+    }
+    rows = doc.get("rows") if isinstance(doc.get("rows"), list) else []
+    rows = [[v for v in row if v in charts] for row in rows if isinstance(row, list)]
+    rows = [row for row in rows if row]
+    placed = {v for row in rows for v in row}
+    rows += [[v] for v in sorted(charts, key=_view_number) if v not in placed]
+    if not charts:
+        charts, rows = {"v1": "1m"}, [["v1"]]
     return {
         "title": name,
         "theme": "dark",
         "sync": {"time": True, "crosshair": True},
         "stackUpright": True,
-        "rows": [["v1"]],
-        "views": [{"id": "v1", "title": chart_title}],
+        "rows": rows,
+        "views": [
+            {"id": vid, "title": f"{symbol} {charts[vid]}"}
+            for vid in sorted(charts, key=_view_number)
+        ],
+        "replay": "server",
+        "sizes": None,
     }
 
 
