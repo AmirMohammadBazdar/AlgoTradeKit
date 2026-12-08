@@ -64,6 +64,11 @@ a.link:hover{text-decoration:underline}
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(190px,1fr));gap:12px;margin-top:14px}
 .pair{display:flex;gap:6px;align-items:center}
 .pair input{flex:1}
+/* The default size: the number keeps room for its digits, and goes under its unit when the
+   two do not fit side by side (a <select> is as wide as its longest choice) */
+.pair.size{flex-wrap:wrap}
+.pair.size select{flex:1 1 auto}
+.pair.size input{flex:1 1 90px}
 .unit{font-size:12px;color:var(--text2);white-space:nowrap}
 label.check{flex-direction:row;align-items:center;gap:8px;font-size:12px;color:var(--text)}
 label.check input{height:auto}
@@ -147,7 +152,7 @@ label.check input{height:auto}
             <span class="unit" id="f-commission-unit"></span></span></label>
         <label>Ticks <select id="f-ticks"></select></label>
         <label>Default size
-          <span class="pair">
+          <span class="pair size">
             <select id="f-size-mode">
               <option value="lots">lots</option>
               <option value="risk_percent">% of balance at risk</option>
