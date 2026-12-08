@@ -21,6 +21,22 @@ What it shows (v1.4.0) — the whole of a manual backtest's small file is its la
 * Open, Extend (a later end date), Rename and Delete (it moves to ``_deleted/``) on the
   saved ones; after Ctrl+C every backtest is saved, and Open makes it again.
 
+The Chart link is the backtest's replay — one clock, in Python, for every chart and
+every browser on it:
+
+* «＋ Chart» adds a chart of any timeframe (1m … 1w), ✕ takes one away; on a wide
+  screen ⊞ LAYOUT arranges them for the backtest itself.  A chart's own timeframe menu
+  switches it.  Its indicators (INDICATORS) and your drawings are kept with it;
+* the bar under the page's header: ▶ / ⏸ at ×1 … ×3600 real time (×10 at first: a 1m
+  candle in 6 s), ▶| one tick or one candle of any chart's timeframe, «Go to» a date
+  and time — an earlier one goes back, once you say OK — and the replay's time.  Space
+  plays or pauses, Shift+→ steps, with the pointer on a chart too;
+* each chart's newest candle forms from the ticks played so far; a weekend takes no
+  time; with «Pause on fills and closes» on (it is at first) the replay stops at the
+  tick that fills an order or closes a position, and it always stops at the end;
+* the charts, their arrangement, indicators and drawings are kept in the backtest's
+  ``charts.json``, the speed and the step in its ``session.json``.
+
 The backtests are kept in ``manual_backtests/`` beside this script (or ``--folder``),
 with the candles they share in ``manual_backtests/_data``.  The panel is served on
 127.0.0.1 only: from another machine, use an SSH tunnel.  It needs the network to
