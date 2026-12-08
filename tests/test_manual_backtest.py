@@ -158,6 +158,15 @@ class Socket:
         self.ws.close()
 
 
+def _strict(text):
+    """*text* read as a page reads it: ``JSON.parse`` knows no NaN and no Infinity."""
+
+    def refuse(word):
+        raise AssertionError(f"a page cannot read {word}: not JSON")
+
+    return json.loads(text, parse_constant=refuse)
+
+
 def _row(listing, name):
     return next((b for b in listing["backtests"] if b["name"] == name), None)
 
@@ -495,6 +504,28 @@ class TestTheReport:
             got = [page.until("report_data")["n"] for _ in range(30)]
             assert got == list(range(30))
             page.close()
+        panel.close()
+
+    def test_what_a_page_is_sent_is_strict_json(self, make):
+        """A backtest with no trade has a profit factor of inf: Python wrote it as
+        Infinity, the page's JSON.parse refused the whole message, and the report
+        stayed on «Loading report data…».  A number that is not finite goes as null."""
+        backtest = make()
+        panel = Socket(backtest)
+        bid = _create(panel)["id"]
+        port = backtest._server.port
+        page = connect(f"ws://127.0.0.1:{port}/s/{bid}/report/ws", max_size=None)
+        first = _strict(page.recv(timeout=15))
+        assert (first["type"], first["summary"]["total_trades"]) == ("report_data", 0)
+        assert first["summary"]["profit_factor"] is None
+
+        odd = {"a": float("inf"), "b": [float("nan"), 1.5], "c": {"d": float("-inf")}}
+        backtest._server.send(("report", bid), {"type": "report_data", **odd})
+        got = _strict(page.recv(timeout=15))
+        while got["type"] != "report_data":  # a heartbeat
+            got = _strict(page.recv(timeout=15))
+        assert (got["a"], got["b"], got["c"]) == (None, [None, 1.5], {"d": None})
+        page.close()
         panel.close()
 
 
@@ -950,3 +981,105 @@ class TestTheObject:
                 match=f"did not start on 127.0.0.1:{port} " r"\(is the port in use\?\)",
             ):
                 backtest._server.start()
+
+
+# ---------------------------------------------------------------------------
+# In a real browser
+# ---------------------------------------------------------------------------
+
+
+def _browser_or_skip():
+    """The pictures' headless Chromium; skipped where Playwright or its Chromium is not
+    installed, as ``test_snapshot`` is."""
+    from AlgoTradeKit.visual import _snapshot
+
+    try:
+        _snapshot.check_engine()
+    except (ImportError, _snapshot.SnapshotError) as exc:
+        pytest.skip(str(exc))
+    return _snapshot
+
+
+# The report's title, and its Profit Factor box's text (its label, its value, its note)
+_TITLE_AND_FACTOR = (
+    "() => [document.getElementById('report-title').textContent,"
+    " [...document.querySelectorAll('.kpi')].map(k => k.innerText)"
+    ".find(t => /^profit factor/i.test(t))]"
+)
+
+
+class TestInTheBrowser:
+    """What only a browser shows: a message its JSON.parse refuses, a field too narrow
+    for its number."""
+
+    def test_the_default_size_shows_its_number(self, make):
+        """A <select> is as wide as its longest choice («% of balance at risk»): beside
+        it the number had 39 px, and 0.01 showed as «0.(»."""
+        snapshot = _browser_or_skip()
+        backtest = make()
+        url = f"http://127.0.0.1:{backtest._server.port}/"
+
+        def look(playwright, get_browser):
+            seen = []
+            for width, height in ((1366, 900), (1920, 1080), (390, 844)):
+                context = get_browser().new_context(viewport={"width": width, "height": height})
+                try:
+                    page = context.new_page()
+                    page.goto(url)
+                    page.fill("#f-search", "XAU")
+                    page.click("[data-act=pick][data-symbol=XAUUSD]")
+                    page.wait_for_function("document.getElementById('f-size-value').value")
+                    for mode in ("lots", "risk_percent", "risk_money", "value"):
+                        page.select_option("#f-size-mode", mode)
+                        seen.append(
+                            (width, mode)
+                            + tuple(
+                                page.evaluate(
+                                    "() => { const i = document.getElementById('f-size-value');"
+                                    " return [i.value, i.scrollWidth <= i.clientWidth,"
+                                    " i.clientWidth]; }"
+                                )
+                            )
+                        )
+                finally:
+                    context.close()
+            return seen
+
+        seen = snapshot._engine.run(look, 90.0)
+        assert [s[2] for s in seen[:4]] == ["0.01", "1", "100", "10000"]
+        for width, mode, value, fits, room in seen:
+            assert fits and room >= 80, (width, mode, value, room)
+
+    def test_the_report_of_a_backtest_with_no_trade_shows(self, make):
+        snapshot = _browser_or_skip()
+        backtest = make()
+        panel = Socket(backtest)
+        bid = _create(panel)["id"]
+        url = f"http://127.0.0.1:{backtest._server.port}/s/{bid}/report/"
+
+        def look(playwright, get_browser):
+            context = get_browser().new_context(viewport={"width": 1280, "height": 800})
+            errors = []
+            try:
+                page = context.new_page()
+                page.on("pageerror", lambda error: errors.append(str(error)))
+                page.on("console", lambda m: errors.append(m.text) if m.type == "error" else None)
+                page.goto(url)
+                if page.evaluate("typeof Chart === 'undefined'"):
+                    return None  # this machine cannot reach cdn.jsdelivr.net
+                page.wait_for_function(
+                    "getComputedStyle(document.getElementById('loading')).display === 'none'",
+                    timeout=30_000,
+                )
+                return page.evaluate(_TITLE_AND_FACTOR), errors
+            finally:
+                context.close()
+
+        answer = snapshot._engine.run(look, 90.0)
+        panel.close()
+        if answer is None:
+            pytest.skip(snapshot.NO_JSDELIVR)
+        (title, factor), errors = answer
+        assert title.endswith(NAME)
+        assert factor.split("\n")[1] == "—"
+        assert errors == []
