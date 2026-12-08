@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, fields
 from datetime import datetime, timezone
 from pathlib import Path
@@ -139,31 +140,14 @@ class ManualSession:
         self._live = True
         self._remade: list[dict[str, Any]] = []
         self._ticked = False
+        self._listeners: list[Callable[[], None]] = []
 
         # The journal: the actions in force, the checks in force, and where the
-        # replay stood — session.json's, unless the journal went on after it: a
-        # close shows the replay got that far, a go-back where it went.  (The
-        # account is made again up to its last action in any case.)
-        known = int(settings.get("journal_lines", 0))
-        clock = int(settings["clock_ms"])
-        effective: list[dict[str, Any]] = []
-        checks: list[dict[str, Any]] = []
-        for number, record in enumerate(records):
-            later = number >= known
-            if "check" in record:
-                checks.append(record["check"])
-                if later:
-                    clock = max(clock, int(record["check"]["at"]))
-            elif "checks" in record:
-                checks = list(record["checks"])
-            elif record.get("action") == "back":
-                to = int(record["to"])
-                effective = [a for a in effective if a["at"] <= to]
-                checks = [c for c in checks if c["at"] <= to]
-                if later:
-                    clock = to
-            else:
-                effective.append(record)
+        # replay stood (journal_state).  The account is made again up to its last
+        # action in any case.
+        effective, checks, clock = journal_state(
+            records, int(settings.get("journal_lines", 0)), int(settings["clock_ms"])
+        )
         self._journal_count = len(records)
         self._effective = effective
         self._checks = checks
@@ -421,6 +405,7 @@ class ManualSession:
             self._checks = [c for c in self._checks if c["at"] <= to]
             self._remake(to)
             self.save()
+            self._tell()
             return {"to": to, "actions": actions, "positions": len(tickets)}
 
     def extend(self, end_ms: int) -> None:
@@ -527,6 +512,40 @@ class ManualSession:
             f"<ManualSession {self.name!r} {self.symbol} at {_stamp(self._clock)}: "
             f"{len(self._stepper.closed_trades)} closes, {len(self._stepper.open_positions)} open>"
         )
+
+    # ------------------------------------------------------------------
+    # For the manual backtest's server (``ManualBacktest``)
+    # ------------------------------------------------------------------
+
+    def _listen(self, callback: Callable[[], None]) -> None:
+        """Call *callback()* after the replay closes a trade and after a go-back: the
+        server keeps the report current by it.  It is called under the session's
+        lock, so it only takes note."""
+        self._listeners.append(callback)
+
+    def _tell(self) -> None:
+        for callback in list(self._listeners):
+            try:
+                callback()
+            except Exception:  # a page's helper never stops the replay
+                pass
+
+    def _move(self, path: str | os.PathLike[str]) -> None:
+        """The folder was renamed to *path* (the panel's Rename, under this session's
+        lock): the files are written there from now on."""
+        with self._lock:
+            self.path = Path(path)
+            self.name = self.path.name
+            self._journal_path = self.path / JOURNAL_FILE
+            self._config.config_id = self.name
+
+    def _update_settings(self, **values: Any) -> None:
+        """Keep more settings in ``session.json`` (the panel's: ``id``,
+        ``history_days``, ``default_size``, ``strategy_on_charts``, ``opened``), and
+        write it now."""
+        with self._lock:
+            self._settings.update(values)
+            self.save()
 
     # ------------------------------------------------------------------
     # Inside
@@ -716,6 +735,8 @@ class ManualSession:
                 self._write({"check": check})
             else:
                 self._remade.append(check)
+        if self._live:
+            self._tell()
 
     def _compare(self, checks: list[dict[str, Any]]) -> None:
         """Opening the folder: the closes made again against the check lines."""
@@ -745,6 +766,37 @@ class ManualSession:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def journal_state(
+    records: list[dict[str, Any]], known: int, clock: int
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], int]:
+    """
+    A journal read in order: the actions in force, the check lines in force, and
+    where the replay stood — *clock*, ``session.json``'s, unless the journal went
+    on after its first *known* lines: a close shows the replay got that far, a
+    go-back where it went.
+    """
+    effective: list[dict[str, Any]] = []
+    checks: list[dict[str, Any]] = []
+    for number, record in enumerate(records):
+        later = number >= known
+        if "check" in record:
+            checks.append(record["check"])
+            if later:
+                clock = max(clock, int(record["check"]["at"]))
+        elif "checks" in record:
+            checks = list(record["checks"])
+        elif record.get("action") == "back":
+            to = int(record["to"])
+            effective = [a for a in effective if a["at"] <= to]
+            checks = [c for c in checks if c["at"] <= to]
+            if later:
+                clock = to
+        else:
+            effective.append(record)
+    return effective, checks, clock
+
 
 _CHANGES = (
     "price",
