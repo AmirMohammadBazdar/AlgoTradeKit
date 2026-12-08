@@ -94,6 +94,45 @@ body.arranging #lay-reset,body.arranging #lay-done{display:inline-block}
           border-radius:4px;font-size:10px;font-family:'Courier New',monospace;cursor:pointer}
 #rp-note{font-size:10px;color:var(--accent);padding-left:8px;display:none}
 #rp-note.show{display:inline}
+
+/* ── A manual backtest's page (v1.4.0): its clock is the server's ── */
+#add-wrap{display:none;position:relative}
+body.manual #add-wrap{display:block}
+body.manual #rp{display:none}
+#add-menu{display:none;position:fixed;z-index:30;min-width:78px;background:var(--bg2);
+          border:1px solid var(--border);border-radius:6px;padding:4px;box-shadow:0 8px 24px #000a;
+          max-height:60vh;overflow-y:auto}
+#add-menu.open{display:block}
+.add-opt{display:block;width:100%;text-align:left;padding:5px 9px;border:0;border-radius:4px;
+         background:transparent;color:var(--text2);cursor:pointer;font-size:11px;
+         font-family:'Courier New',monospace}
+.add-opt:hover{background:var(--bg3);color:var(--text)}
+#mbar{display:none;height:30px;background:var(--bg2);border-bottom:1px solid var(--border);
+      align-items:center;padding:0 12px;gap:6px;flex-shrink:0;
+      overflow-x:auto;overflow-y:hidden;scrollbar-width:none}
+#mbar::-webkit-scrollbar{display:none}
+body.manual #mbar{display:flex}
+#mbar > *{flex-shrink:0}
+#mbar select{height:22px;background:var(--bg3);color:var(--text2);border:1px solid var(--border);
+             border-radius:4px;font-size:10px;font-family:'Courier New',monospace;cursor:pointer}
+#mb-play{min-width:30px}
+#mb-clock{font-family:'Courier New',monospace;font-size:11px;color:var(--text);padding:0 6px;
+          white-space:nowrap}
+#mb-goto-box{display:none;align-items:center;gap:4px}
+#mb-goto-box.open{display:flex}
+#mb-goto-at{background:var(--bg);color:var(--text);border:1px solid var(--border);border-radius:4px;
+            padding:1px 5px;font-family:'Courier New',monospace;font-size:11px;color-scheme:dark}
+body.light #mb-goto-at{color-scheme:light}
+#mb-pause-label{font-size:10px;color:var(--text2);display:flex;align-items:center;gap:4px;
+                cursor:pointer;white-space:nowrap}
+#mb-status{font-size:11px;color:var(--accent);white-space:nowrap}
+body.looker #mbar button,body.looker #mbar select,body.looker #mb-pause-label,
+body.looker #add-chart,body.looker .cell-x{opacity:.45}
+.cell-x{display:none;position:absolute;top:2px;right:4px;z-index:6;width:18px;height:18px;
+        padding:0;border:1px solid var(--border);border-radius:4px;background:var(--bg2);
+        color:var(--text2);font-size:10px;line-height:16px;cursor:pointer}
+.cell-x:hover{color:var(--text);border-color:var(--accent)}
+body.manual .cell-x{display:block}
 </style>
 </head>
 <body>
@@ -120,6 +159,12 @@ body.arranging #lay-reset,body.arranging #lay-done{display:inline-block}
     </div>
     <span id="rp-note">click a candle on any chart to start</span>
   </div>
+  <!-- v1.4.0: a manual backtest's page adds and removes its own charts -->
+  <div id="add-wrap">
+    <button class="sync-btn" id="add-chart" onclick="toggleAddMenu()"
+            title="Add a chart of any timeframe">＋ Chart</button>
+    <div id="add-menu"></div>
+  </div>
   <div id="sync-box">
     <!-- v1.3.0: the viewer's own arrangement of the charts, kept in this browser -->
     <button class="sync-btn" id="lay-btn" onclick="arrangeToggle()"
@@ -130,6 +175,27 @@ body.arranging #lay-reset,body.arranging #lay-done{display:inline-block}
     <button class="sync-btn" id="sync-time"  onclick="toggleSync('time')"  title="Scroll and zoom every chart together">TIME</button>
     <button class="sync-btn" id="sync-cross" onclick="toggleSync('crosshair')" title="Mirror the crosshair onto every chart">CROSSHAIR</button>
   </div>
+</div>
+
+<!-- v1.4.0: a manual backtest's replay — one clock, the server's, for every chart -->
+<div id="mbar">
+  <button class="sync-btn" id="mb-play" onclick="manualPlay()" title="Play / pause (Space)">▶</button>
+  <select id="mb-speed" onchange="manualSpeed(this.value)" title="Speed, × real time"></select>
+  <button class="sync-btn" id="mb-step" onclick="manualStep()"
+          title="One step of the size beside it (Shift+→)">▶|</button>
+  <select id="mb-size" onchange="manualSize(this.value)" title="A step: one tick, or a candle"></select>
+  <button class="sync-btn" id="mb-goto" onclick="manualGotoOpen()"
+          title="Go to a date and time (an earlier one goes back)">Go to</button>
+  <span id="mb-goto-box">
+    <input type="datetime-local" id="mb-goto-at" step="60" onkeydown="manualGotoKey(event)"/>
+    <button class="sync-btn" id="mb-goto-go" onclick="manualGotoSubmit()">Go</button>
+  </span>
+  <span id="mb-clock"></span>
+  <label id="mb-pause-label" title="Stop when an order fills or a position closes">
+    <input type="checkbox" id="mb-pause" onchange="manualPauseSwitch(this.checked)"/>
+    Pause on fills and closes
+  </label>
+  <span id="mb-status"></span>
 </div>
 
 <div id="page"><div id="empty">loading…</div></div>
@@ -164,6 +230,9 @@ async function loadLayout(){
   document.body.classList.toggle('light', layout.theme === 'light');
   sync = Object.assign({time: true, crosshair: true}, layout.sync || {});
   renderSyncButtons();
+  if(layout.replay === 'server') manualStart();         // v1.4.0
+  // v1.4.0: a manual backtest's charts come and go; the ones still there keep their frames
+  if(manual && rowsNow.length){ manualRelayout(); return; }
   renderLayout();
 }
 
@@ -178,7 +247,8 @@ function renderLayout(){
   // v1.3.0: the viewer's own arrangement for this screen's shape, or the program's
   rowsNow = rowsFor(shapeNow());
   if(!rowsNow.length){
-    page.innerHTML = '<div id="empty">no charts on this page</div>';
+    page.innerHTML = manual ? '<div id="empty">No chart: add one with ＋ Chart</div>'
+                            : '<div id="empty">no charts on this page</div>';
     return;
   }
   buildRows(rowsNow, makeCell);
@@ -214,6 +284,14 @@ function makeCell(id){
   veil.appendChild(name); veil.appendChild(how);
   veil.addEventListener('pointerdown', ev => arrangeStart(ev, id));
   cell.appendChild(veil);
+  if(manual){                                          // v1.4.0: a chart can be removed
+    const x = document.createElement('button');
+    x.className = 'cell-x';
+    x.textContent = '✕';
+    x.title = 'Remove this chart';
+    x.onclick = ev => { if(ev && ev.stopPropagation) ev.stopPropagation(); removeChart(id); };
+    cell.appendChild(x);
+  }
   return cell;
 }
 
@@ -353,6 +431,8 @@ function shapeNow(){ return window.innerHeight > window.innerWidth ? 'upright' :
 
 // The viewer's own arrangement for *shape*, merged with the program's, or null
 function ownRows(shape){
+  // v1.4.0: on a wide screen a manual backtest's arrangement is its own (the server's)
+  if(manual && shape === 'wide') return null;
   const saved = readArrangement();
   const rows = saved && saved.rows && saved.rows[shape];
   return Array.isArray(rows) ? mergedRows(rows) : null;
@@ -392,7 +472,8 @@ function pageRows(){
 
 function applySizes(){
   const saved = readArrangement();
-  const sizes = (saved && saved.sizes && saved.sizes[shapeNow()]) || {};
+  let sizes = (saved && saved.sizes && saved.sizes[shapeNow()]) || {};
+  if(manual && shapeNow() === 'wide') sizes = (layout && layout.sizes) || {};   // v1.4.0
   const rowFlex = sizes.rows || [], cellFlex = sizes.cells || {};
   pageRows().forEach((row, i) => { row.style.flex = Number(rowFlex[i]) > 0 ? rowFlex[i] : 1; });
   rowsNow.flat().forEach(id => {
@@ -409,8 +490,13 @@ function saveSizes(){
     const cell = document.getElementById('cell-' + id);
     if(cell) cells[id] = parseFloat(cell.style.flex) || 1;
   });
-  saved.sizes[shapeNow()] = {
-    rows: pageRows().map(row => parseFloat(row.style.flex) || 1), cells};
+  const sizes = {rows: pageRows().map(row => parseFloat(row.style.flex) || 1), cells};
+  if(manual && shapeNow() === 'wide'){                 // v1.4.0: the backtest's own
+    if(manualAllowed()) manualSend({type: 'sizes', sizes});
+    else applySizes();
+    return;
+  }
+  saved.sizes[shapeNow()] = sizes;
   writeArrangement(saved);
 }
 
@@ -472,6 +558,10 @@ function sameRows(a, b){ return JSON.stringify(a) === JSON.stringify(b); }
 
 // RESET: the program's layout again, for the shape the screen has now
 function arrangeReset(){
+  if(manual && shapeNow() === 'wide'){                 // v1.4.0: a row each, in order
+    if(manualAllowed()) manualSend({type: 'arrange', reset: true});
+    return;
+  }
   saveRows(shapeNow(), null);
   applyShape(true);
 }
@@ -539,6 +629,10 @@ function arrangeEnd(ev){
   const shape = shapeNow(), seen = visibleRows(shape);
   const rows = rearranged(seen, id, drop.id, drop.zone);
   if(sameRows(rows, seen)) return;
+  if(manual && shape === 'wide'){                      // v1.4.0: the backtest's own
+    if(manualAllowed()) manualSend({type: 'arrange', rows});
+    return;
+  }
   saveRows(shape, rows);                          // theirs for this shape now, even sizes
   applyShape(true);
 }
@@ -559,6 +653,7 @@ function setActive(id){
   document.querySelectorAll('.cell').forEach(c =>
     c.classList.toggle('active', c.id === 'cell-' + id));
   replayClock();                          // v1.3.0: in the chart in use's zones
+  if(manual) manualRender();              // v1.4.0
 }
 
 // ── Time zones (v1.3.0) ────────────────────────────────────────
@@ -787,11 +882,18 @@ window.addEventListener('message', ev => {
       if(typeof msg.source === 'string' && typeof msg.display === 'string'){
         viewZones[id] = {source: msg.source, display: msg.display};
         replayClock();
+        if(manual) manualRender();        // v1.4.0
       }
       break;
     case 'paste':
       // v1.3.0: a Ctrl+V in a chart the pointer has left belongs to the chart in use
       pasteInto(msg.text);
+      break;
+    case 'replay-key':
+      // v1.4.0: Space or Shift+→ pressed in a chart of a manual backtest's page
+      if(!manual) break;
+      if(msg.key === 'play') manualPlay();
+      else if(msg.key === 'step') manualStep();
       break;
   }
 });
@@ -819,6 +921,303 @@ document.addEventListener('paste', e => {
   if(!isCopiedDrawing(text)) return;         // anything else: the browser's own paste
   e.preventDefault();
   pasteInto(text);
+});
+
+// ═══════════════════════════════════════════════════════════════
+//  A MANUAL BACKTEST'S PAGE (v1.4.0)
+//  Its layout says "replay": "server": the clock is the server's, one for
+//  every chart and every browser. The page opens a socket of its own beside
+//  its address (ws?view=page): the replay's state comes in; ▶ ⏸ ▶| Go to, the
+//  speed, the step's size and the pause switch go out, and so do «＋ Chart»,
+//  ✕ and, on a wide screen, the arrangement of the charts (the backtest's own,
+//  kept by the server; upright it stays this browser's). Times are shown, and
+//  Go to is read, in the zone the chart in use shows its times in.
+// ═══════════════════════════════════════════════════════════════
+let manual = false;            // this page's clock is the server's
+let mstate = null;             // the replay's state, as the server last sent it
+let mcanEdit = true;           // this page has the key (the server says)
+let mnote = null;              // a passing word: {text, until}
+let mws = null, mretry = null;
+const LOOK_ONLY = 'This page only looks: open it with its key.';
+const ADD_TIMEFRAMES = ['1m','3m','5m','15m','30m','1h','2h','4h','6h','8h','12h','1d','3d','1w'];
+const WEEKDAYS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+const pad2 = n => String(n).padStart(2, '0');
+
+function manualStart(){
+  if(manual) return;
+  manual = true;
+  document.body.classList.add('manual');
+  if(replay.active || replay.picking) replayExit();
+  renderAddMenu();
+  manualConnect();
+}
+
+function manualConnect(){
+  const q = new URLSearchParams();
+  q.set('view', 'page');
+  if(editKey) q.set('key', editKey);
+  const base = (location.pathname || '/').replace(/[^/]*$/, '');
+  mws = new WebSocket(`ws://${location.host}${base}ws?${q.toString()}`);
+  mws.onmessage = e => { try{ manualMessage(JSON.parse(e.data)); }catch(err){ console.error(err); } };
+  mws.onclose = () => {
+    mws = null;
+    mnote = {text: 'Disconnected: trying again…', until: Infinity};
+    manualRender();
+    clearTimeout(mretry);
+    mretry = setTimeout(manualConnect, 2000);
+  };
+  mws.onerror = () => { try{ mws.close(); }catch{} };
+}
+
+function manualSend(m){
+  if(mws && mws.readyState === 1) mws.send(JSON.stringify(m));
+}
+
+function manualMessage(msg){
+  switch(msg.type){
+    case 'access':
+      mcanEdit = msg.edit !== false;
+      mnote = null;
+      manualRender();
+      break;
+    case 'replay':
+      // Answered at the next frame: the server holds the next state until then
+      requestAnimationFrame(() => manualSend({type: 'ack'}));
+      mstate = msg;
+      manualRender();
+      break;
+    case 'layout_changed':
+      loadLayout();
+      break;
+    case 'back_preview':
+      manualBack(msg);
+      break;
+    case 'refused':
+      manualSay(msg.text || 'Refused');
+      break;
+  }
+}
+
+function manualSay(text){
+  mnote = {text, until: Date.now() + 6000};
+  manualRender();
+  setTimeout(manualRender, 6100);
+}
+
+function manualAllowed(){
+  if(mcanEdit) return true;
+  manualSay(LOOK_ONLY);
+  return false;
+}
+
+// ── Times: the stamps are the venue's clock, shown in the chart in use's zone ──
+function manualZones(){
+  const known = Object.keys(viewZones);
+  return viewZones[activeView] || (known.length ? viewZones[known[0]]
+                                                : {source: 'UTC', display: 'UTC'});
+}
+function wallOf(z, instant){
+  if(z === 'UTC'){
+    const t = new Date(instant);
+    return {y: t.getUTCFullYear(), mo: t.getUTCMonth() + 1, d: t.getUTCDate(),
+            h: t.getUTCHours(), mi: t.getUTCMinutes(), s: t.getUTCSeconds()};
+  }
+  const p = zoneWall(z, instant);
+  return {y: +p.year, mo: +p.month, d: +p.day, h: +p.hour % 24, mi: +p.minute, s: +p.second};
+}
+function manualWall(stamp){
+  const z = manualZones();
+  const instant = stamp - zoneShift(z.source, stamp - zoneShift(z.source, stamp));
+  return wallOf(z.display, instant);
+}
+// «Tue 2026-11-03 14:07:12»
+function manualLabel(stamp){
+  const w = manualWall(stamp);
+  const day = WEEKDAYS[new Date(Date.UTC(w.y, w.mo - 1, w.d)).getUTCDay()];
+  return `${day} ${w.y}-${pad2(w.mo)}-${pad2(w.d)} ${pad2(w.h)}:${pad2(w.mi)}:${pad2(w.s)}`;
+}
+function manualInputValue(stamp){
+  const w = manualWall(stamp);
+  return `${w.y}-${pad2(w.mo)}-${pad2(w.d)}T${pad2(w.h)}:${pad2(w.mi)}`;
+}
+// The field's wall time, in the zone shown, as the venue's stamp
+function manualParse(value){
+  const m = /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2})/.exec(value || '');
+  if(!m) return null;
+  const wall = Date.UTC(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+  if(!Number.isFinite(wall)) return null;
+  const z = manualZones();
+  const instant = wall - zoneShift(z.display, wall - zoneShift(z.display, wall));
+  return instant + zoneShift(z.source, instant);
+}
+// «14:30» on the replay's day, «2026-11-02 14:30» on another
+function manualWhen(stamp){
+  const w = manualWall(stamp);
+  const hm = `${pad2(w.h)}:${pad2(w.mi)}`;
+  if(mstate){
+    const now = manualWall(mstate.clock + 1);
+    if(now.y === w.y && now.mo === w.mo && now.d === w.d) return hm;
+  }
+  return `${w.y}-${pad2(w.mo)}-${pad2(w.d)} ${hm}`;
+}
+
+// ── The bar ───────────────────────────────────────────────────
+function fillSelect(id, options, value){
+  const el = document.getElementById(id);
+  if(!el) return;
+  const key = JSON.stringify(options);
+  if(el._options !== key){
+    el.innerHTML = '';
+    options.forEach(([v, label]) => {
+      const o = document.createElement('option');
+      o.value = v;
+      o.textContent = label;
+      el.appendChild(o);
+    });
+    el._options = key;
+  }
+  el.value = value;
+}
+
+function manualRender(){
+  if(!manual) return;
+  document.body.classList.toggle('looker', !mcanEdit);
+  const st = mstate;
+  const play = document.getElementById('mb-play');
+  if(play) play.textContent = st && st.playing ? '⏸' : '▶';
+  fillSelect('mb-speed', st ? st.speeds.map(v => [String(v), '×' + v]) : [],
+             st ? String(st.speed) : '');
+  fillSelect('mb-size', st ? st.steps.map(v => [v, v]) : [], st ? st.step : '');
+  const pause = document.getElementById('mb-pause');
+  if(pause) pause.checked = !!(st && st.pause);
+  const clock = document.getElementById('mb-clock');
+  if(clock) clock.textContent = st ? manualLabel(st.clock + 1) : '';
+  const status = document.getElementById('mb-status');
+  if(status) status.textContent = mnote && Date.now() < mnote.until ? mnote.text
+                                                                   : (st && st.status) || '';
+}
+
+function manualPlay(){
+  if(!manualAllowed() || !mstate) return;
+  manualSend({type: mstate.playing ? 'pause' : 'play'});
+}
+function manualStep(){
+  if(manualAllowed()) manualSend({type: 'step'});
+}
+function manualSpeed(value){
+  if(manualAllowed()) manualSend({type: 'speed', speed: Number(value)});
+  else manualRender();
+}
+function manualSize(value){
+  if(manualAllowed()) manualSend({type: 'size', size: value});
+  else manualRender();
+}
+function manualPauseSwitch(on){
+  if(manualAllowed()) manualSend({type: 'pause_switch', on: !!on});
+  else manualRender();
+}
+
+function manualGotoOpen(){
+  const box = document.getElementById('mb-goto-box');
+  if(!box) return;
+  if(box.classList.contains('open')){ box.classList.remove('open'); return; }
+  if(!manualAllowed()) return;
+  const input = document.getElementById('mb-goto-at');
+  if(input && mstate) input.value = manualInputValue(mstate.clock + 1);
+  box.classList.add('open');
+  try{ input.focus(); }catch{}
+}
+function manualGotoKey(e){
+  if(e.key === 'Enter'){ manualGotoSubmit(); e.preventDefault(); }
+  else if(e.key === 'Escape'){
+    document.getElementById('mb-goto-box').classList.remove('open');
+    e.preventDefault();
+  }
+}
+function manualGotoSubmit(){
+  if(!manualAllowed()) return;
+  const to = manualParse(document.getElementById('mb-goto-at').value);
+  if(to == null){ manualSay('Go to: that is not a date and a time'); return; }
+  document.getElementById('mb-goto-box').classList.remove('open');
+  manualSend({type: 'goto', to});
+}
+// An earlier time goes back (Q3.2 b): the page asks first, every time
+function manualBack(msg){
+  const count = (n, word) => n === 0 ? `no ${word}` : `${n} ${word}${n === 1 ? '' : 's'}`;
+  const text = `Going back to ${manualWhen(msg.to)} removes ${count(msg.positions, 'position')}`
+             + ` and ${count(msg.actions, 'action')}.`;
+  if(confirm(text)) manualSend({type: 'goto', to: msg.to, confirm: true});
+}
+
+// ── The charts: added, removed, arranged ──────────────────────
+function renderAddMenu(){
+  const menu = document.getElementById('add-menu');
+  if(!menu || menu.children.length) return;
+  ADD_TIMEFRAMES.forEach(tf => {
+    const b = document.createElement('button');
+    b.className = 'add-opt';
+    b.textContent = tf;
+    b.onclick = () => addChart(tf);
+    menu.appendChild(b);
+  });
+}
+function toggleAddMenu(){
+  const menu = document.getElementById('add-menu');
+  if(!menu) return;
+  if(menu.classList.contains('open')){ menu.classList.remove('open'); return; }
+  if(!manualAllowed()) return;
+  const r = document.getElementById('add-chart').getBoundingClientRect();
+  menu.style.left = r.left + 'px';
+  menu.style.top = (r.bottom + 4) + 'px';
+  menu.classList.add('open');
+}
+function addChart(tf){
+  const menu = document.getElementById('add-menu');
+  if(menu) menu.classList.remove('open');
+  if(manualAllowed()) manualSend({type: 'add_chart', timeframe: tf});
+}
+// ✕ asks first when the chart holds the viewer's work
+function removeChart(id){
+  if(!manualAllowed()) return;
+  const c = mstate && mstate.charts ? mstate.charts[id] : null;
+  if(c && (c.drawings || c.indicators)){
+    const parts = [];
+    if(c.drawings) parts.push(`${c.drawings} drawing${c.drawings === 1 ? '' : 's'}`);
+    if(c.indicators) parts.push(`${c.indicators} indicator${c.indicators === 1 ? '' : 's'}`);
+    if(!confirm(`Remove ${c.title} with its ${parts.join(' and ')}?`)) return;
+  }
+  manualSend({type: 'remove_chart', view: id});
+}
+// A new layout from the server: the charts still there keep their frames
+function manualRelayout(){
+  const known = new Set((layout.views || []).map(v => v.id));
+  Object.keys(frames).forEach(id => { if(!known.has(id)) delete frames[id]; });
+  if(!rowsFor(shapeNow()).flat().length){ renderLayout(); return; }
+  rowsNow.flat().forEach(id => {
+    const cell = document.getElementById('cell-' + id);
+    const name = cell && cell.querySelector ? cell.querySelector('.vt') : null;
+    if(name) name.textContent = titleOf(id);
+  });
+  applyShape(true);
+  document.getElementById('lay-btn').style.display = rowsNow.flat().length > 1 ? '' : 'none';
+  if(!rowsNow.flat().includes(activeView)) setActive(rowsNow.flat()[0]);
+}
+
+document.addEventListener('mousedown', e => {
+  const wrap = document.getElementById('add-wrap');
+  const menu = document.getElementById('add-menu');
+  if(menu && wrap && wrap.contains && !wrap.contains(e.target)) menu.classList.remove('open');
+});
+
+// Space plays or pauses, Shift+→ steps (the charts pass them on from their frames)
+document.addEventListener('keydown', e => {
+  if(!manual) return;
+  const tag = (e.target && e.target.tagName) || '';
+  if(/^(INPUT|TEXTAREA|SELECT)$/.test(tag)) return;
+  if(e.code !== 'Space' && !(e.shiftKey && e.key === 'ArrowRight')) return;
+  if(tag === 'BUTTON'){ try{ e.target.blur(); }catch{} }   // never clicked as well
+  if(e.code === 'Space') manualPlay(); else manualStep();
+  e.preventDefault();
 });
 
 loadLayout();
