@@ -9,6 +9,7 @@ charts and report, on one port::
     /s/<id>/view?view=v1     one of its charts                  socket  /s/<id>/ws?view=v1
     /s/<id>/layout           its layout
     /s/<id>/report/          its report                         socket  /s/<id>/report/ws
+                             the page's replay bar (Part 6)     socket  /s/<id>/ws?view=page
 
 The chart and report pages open ``ws`` beside their own address, so they work
 here as they do at the root of their own servers.
@@ -22,6 +23,17 @@ the whole state.  uvicorn's own keepalive ping is off: under uvicorn 0.27
 (websockets' older protocol) it is a second writer on the socket, and two
 writers on a full socket fail inside websockets.  A heartbeat goes through the
 outbox instead, every ``HEARTBEAT_S``; the pages ignore it.
+
+**A page that cannot keep up gets the newest state, not a backlog** (the replay,
+v1.4.0 Part 6).  While a chart's ``init`` waits in an outbox, a newer one takes its
+place and the updates before it go; a chart's ``candles`` messages that wait are
+merged into one (a candle, an indicator point: the newest of each time wins); the
+page's ``replay`` state that waits is replaced by the newer one.  And an update
+waits on the server until the page has drawn the one before: the page answers each
+with ``{"type": "ack"}`` after its next frame, and the outbox sends the next one
+then (or after ``ACK_WAIT_S`` without an answer).  A browser reads its socket as
+fast as the network brings it, so without that a page slower than the replay
+would fall further behind for as long as it played.
 
 A page of a backtest that is not open is served, and its socket is closed at
 once: the page tries again every 2 s, as every page does, and fills in when the
@@ -64,6 +76,8 @@ LAG_LIMIT_S = 90.0
 BACKLOG_BYTES = 64 << 20
 #: A close that hangs is given up after this long.
 CLOSE_TIMEOUT_S = 5.0
+#: An update is sent at the latest this long after the one before, answered or not.
+ACK_WAIT_S = 2.0
 #: The code a socket is closed with: «try again later».
 CLOSE_CODE = 1013
 #: Seconds uvicorn may spend closing live connections before it stops anyway.
@@ -74,6 +88,13 @@ FIRST_PORT = 8600
 ID_PATTERN = re.compile(r"^[a-z0-9]{8}$")
 
 PANEL = ("panel",)
+#: The messages an outbox keeps only the newest of while they wait; ``candles`` are
+#: merged instead.
+_NEWEST = {"init": ("init", "candles"), "replay": ("replay",)}
+_MERGED = "candles"
+#: The updates a page answers (``_ACK``) once it has drawn them.
+_ANSWERED = ("candles", "replay")
+_ACK = '{"type":"ack"}'
 _HEARTBEAT = json.dumps({"type": "heartbeat"})
 NOT_FOUND = "No backtest here — the panel at / lists them."
 _NOT_FOUND_PAGE = (
@@ -90,6 +111,35 @@ def chart_channel(bid: str, view: str) -> tuple:
 
 def report_channel(bid: str) -> tuple:
     return ("report", bid)
+
+
+def page_channel(bid: str) -> tuple:
+    """The chart page's own socket (its replay bar), beside its charts' (Part 6)."""
+    return ("page", bid)
+
+
+def _merge(old: dict, new: dict) -> dict:
+    """Two ``candles`` messages as one: the bars and the indicator points of both,
+    the newer of each time winning, in time order, and the newer one's clock."""
+    bars = {bar["time"]: bar for bar in old.get("bars") or ()}
+    bars.update({bar["time"]: bar for bar in new.get("bars") or ()})
+    points: dict[str, dict] = {}
+    for message in (old, new):
+        for name, series in (message.get("points") or {}).items():
+            kept = points.setdefault(name, {})
+            kept.update({point["time"]: point for point in series})
+    return {
+        "type": _MERGED,
+        "clock": new.get("clock", old.get("clock")),
+        "bars": [bars[t] for t in sorted(bars)],
+        "points": {name: [kept[t] for t in sorted(kept)] for name, kept in points.items()},
+    }
+
+
+def _replayed(init: dict) -> dict:
+    """A manual backtest chart's ``init``: its candles as they are now (a copy, for
+    the replay goes on folding them), and the page told the clock is the server's."""
+    return {**init, "bars": list(init.get("bars") or ()), "serverReplay": True}
 
 
 def _json(message: dict) -> str:
@@ -125,23 +175,56 @@ class Peer:
     def __init__(self, websocket: Any, where: str) -> None:
         self.ws = websocket
         self.where = where
-        self.queue: collections.deque[tuple[float, str]] = collections.deque()
+        # [born, text, kind, message]: kind and message only where a newer one may
+        # take its place (_NEWEST, _MERGED)
+        self.queue: collections.deque[list] = collections.deque()
         self.size = 0
         self.dead = False
+        self._flight: list | None = None  # what the writer is sending now
+        self._unanswered = 0.0  # when the last update went, while its answer has not come
         self._wake = asyncio.Event()
         loop = asyncio.get_running_loop()
         self._writer = loop.create_task(self._write())
         self._beat = loop.create_task(self._heartbeat())
 
-    def put(self, text: str) -> None:
+    def put(self, text: str, kind: str | None = None, message: dict | None = None) -> None:
+        """Queue *text*.  A *kind* of ``_NEWEST`` takes the place of the waiting
+        messages it makes old; a ``candles`` *message* is merged into the one
+        waiting last, when that one is one too."""
         if self.dead:
             return
-        self.queue.append((time.monotonic(), text))
+        if kind in _NEWEST:
+            self._drop(_NEWEST[kind])
+        elif kind == _MERGED and message is not None:
+            last = self.queue[-1] if self.queue else None
+            if last is not None and last is not self._flight and last[2] == _MERGED:
+                merged = _merge(last[3], message)
+                text = _json(merged)
+                self.size += len(text) - len(last[1])
+                last[1], last[3] = text, merged
+                self._wake.set()
+                return
+        self.queue.append([time.monotonic(), text, kind, message])
         self.size += len(text)
         if self.size > BACKLOG_BYTES:
             self.kill(f"{len(self.queue)} messages ({self.size / 1e6:.1f} MB) waiting")
             return
         self._wake.set()
+
+    def ack(self) -> None:
+        """The page has drawn the last update: the next one may go."""
+        self._unanswered = 0.0
+        self._wake.set()
+
+    def _drop(self, kinds: tuple[str, ...]) -> None:
+        """The waiting messages of *kinds* go (never the one being sent)."""
+        kept: collections.deque[list] = collections.deque()
+        for item in self.queue:
+            if item[2] in kinds and item is not self._flight:
+                self.size -= len(item[1])
+            else:
+                kept.append(item)
+        self.queue = kept
 
     async def _write(self) -> None:
         try:
@@ -150,13 +233,24 @@ class Peer:
                     self._wake.clear()
                     await self._wake.wait()
                     continue
-                born, text = self.queue[0]
-                waited = time.monotonic() - born
+                item = self.queue[0]
+                now = time.monotonic()
+                waited = now - item[0]
                 if waited > LAG_LIMIT_S:
                     self.kill(f"a message waited {waited:.0f} s")
                     return
+                if item[2] in _ANSWERED and self._unanswered:
+                    left = self._unanswered + ACK_WAIT_S - now
+                    if left > 0:  # the page is still on the last one: this one waits (and merges)
+                        self._wake.clear()
+                        try:
+                            await asyncio.wait_for(self._wake.wait(), left)
+                        except asyncio.TimeoutError:
+                            pass
+                        continue
+                self._flight = item
                 try:
-                    await asyncio.wait_for(self.ws.send_text(text), SEND_TIMEOUT_S)
+                    await asyncio.wait_for(self.ws.send_text(item[1]), SEND_TIMEOUT_S)
                 except asyncio.TimeoutError:
                     self.kill(f"a send hung {SEND_TIMEOUT_S:g} s")
                     return
@@ -165,9 +259,13 @@ class Peer:
                 except Exception as exc:
                     self.kill(f"a send failed ({type(exc).__name__})")
                     return
-                if self.queue and self.queue[0][1] is text:
+                finally:
+                    self._flight = None
+                if item[2] in _ANSWERED:
+                    self._unanswered = time.monotonic()
+                if self.queue and self.queue[0] is item:
                     self.queue.popleft()
-                    self.size -= len(text)
+                    self.size -= len(item[1])
         except asyncio.CancelledError:
             pass
 
@@ -235,12 +333,15 @@ class ChartView:
     def _last_init(self, message: dict | None) -> None:
         # A chart refreshes this copy after every change (Chart._refresh_init_cache):
         # it is what a page that connects is sent.
+        if message is not None:
+            message = _replayed(message)
         self.__dict__["_view_init"] = message
         if message is not None:
             self._server.keep(self._channel, "init", message)
 
     def send(self, message: dict) -> None:
         if message.get("type") == "init":
+            message = _replayed(message)
             self.__dict__["_view_init"] = message
         self._server.send(self._channel, message)
 
@@ -363,6 +464,9 @@ class ManualServer:
         async def chart_socket(websocket: WebSocket, bid: str):
             view = websocket.query_params.get("view") or "v1"
             await websocket.accept()
+            if view == "page":
+                await page_socket(websocket, bid)
+                return
             target = owner._chart_target(bid, view)
             if target is None:  # not open: the page tries again in 2 s
                 await websocket.close(code=CLOSE_CODE)
@@ -384,8 +488,45 @@ class ManualServer:
             try:
                 while True:
                     raw = await websocket.receive_text()
+                    if raw == _ACK:
+                        peer.ack()
+                        continue
                     try:
                         handler(_marked(raw, editor))
+                    except Exception:
+                        pass
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+            finally:
+                self._leave(channel, peer)
+
+        async def page_socket(websocket: WebSocket, bid: str) -> None:
+            """The chart page's replay bar: the replay's state, and its requests."""
+            handler = owner._page_handler(bid)
+            if handler is None:  # not open: the page tries again in 2 s
+                await websocket.close(code=CLOSE_CODE)
+                return
+            editor = _may_edit(owner.key, websocket.query_params.get("key"))
+            channel = page_channel(bid)
+            peer = Peer(websocket, f"{bid} page ← {_client(websocket)}")
+
+            def reply(message: dict) -> None:
+                self._call(peer.put, _json(message))
+
+            with self._lock:
+                kept = self._kept.get(channel, {}).get("replay")
+            peer.put(_json({"type": "access", "edit": editor}))
+            if kept is not None:
+                peer.put(_json(kept), "replay")
+            self._join(channel, peer)
+            try:
+                while True:
+                    raw = await websocket.receive_text()
+                    if raw == _ACK:
+                        peer.ack()
+                        continue
+                    try:
+                        handler(_marked(raw, editor), reply)
                     except Exception:
                         pass
             except (WebSocketDisconnect, RuntimeError):
@@ -429,9 +570,11 @@ class ManualServer:
                 del self._peers[channel]
         peer.stop()
 
-    def _fanout(self, channel: tuple, text: str) -> None:
+    def _fanout(
+        self, channel: tuple, text: str, kind: str | None = None, message: dict | None = None
+    ) -> None:
         for peer in list(self._peers.get(channel, ())):
-            peer.put(text)
+            peer.put(text, kind, message)
 
     def _call(self, fn: Callable[..., Any], *args: Any) -> None:
         """Run *fn(\\*args)* on the loop, from any thread; nothing once it has stopped."""
@@ -447,8 +590,8 @@ class ManualServer:
 
     def send(self, channel: tuple, message: dict) -> None:
         """Send *message* to every page on *channel*; an ``init``, a
-        ``navigate_to_candle`` and a ``report_data`` are kept for the pages that
-        connect later."""
+        ``navigate_to_candle``, a ``report_data`` and the replay's state are kept
+        for the pages that connect later."""
         kind = message.get("type")
         if kind == "init":
             self.keep(channel, "init", message)
@@ -456,7 +599,12 @@ class ManualServer:
             self.keep(channel, "navigate", message)
         elif kind == "report_data":
             self.keep(channel, "report", message)
-        self._call(self._fanout, channel, _json(message))
+        elif kind == "replay":
+            self.keep(channel, "replay", message)
+        late = kind if kind in _NEWEST or kind == _MERGED else None
+        self._call(
+            self._fanout, channel, _json(message), late, message if late == _MERGED else None
+        )
 
     def keep(self, channel: tuple, name: str, message: dict) -> None:
         """What a page that connects to *channel* is sent first (an init clears a
@@ -474,6 +622,18 @@ class ManualServer:
             for channel in [c for c in self._kept if len(c) > 1 and c[1] == bid]:
                 del self._kept[channel]
         self._call(self._kill_backtest, bid)
+
+    def close_view(self, bid: str, view: str) -> None:
+        """A chart taken off a backtest's page: forget what its pages are sent, and
+        close their sockets."""
+        channel = chart_channel(bid, view)
+        with self._lock:
+            self._kept.pop(channel, None)
+        self._call(self._kill_channel, channel)
+
+    def _kill_channel(self, channel: tuple) -> None:
+        for peer in list(self._peers.get(channel, ())):
+            peer.kill("the chart was removed")
 
     def _kill_backtest(self, bid: str) -> None:
         for channel, peers in list(self._peers.items()):
