@@ -3909,6 +3909,27 @@ def test_the_report_opens_its_socket_beside_its_own_address(path, url):
     assert result["urls"] == [url]
 
 
+def test_the_report_shows_a_report_with_no_trade_its_socket_brings():
+    """A report with no trade (a manual backtest's, from its start) has a profit factor
+    of inf.  Written as Infinity, the page's JSON.parse refused the whole message and
+    the report stayed on «Loading report data…»: the payload writes it as null."""
+    from AlgoTradeKit.report import build_report_payload
+    from AlgoTradeKit.simulate._config import SimulateConfig
+    from AlgoTradeKit.simulate._report import build_report
+
+    report = build_report([], [], [], SimulateConfig(symbol="XAUUSD"))
+    assert report.profit_factor == float("inf")
+    text = json.dumps({"type": "report_data", **build_report_payload(report)})
+    result = _run(
+        REPORT_HTML,
+        "ev('ws').onmessage({data: " + json.dumps(text) + "});\n"
+        "out.loading = document.getElementById('loading').style.display;\n"
+        "out.content = document.getElementById('report-content').style.display;\n"
+        "out.factor = ev('reportData') ? ev('reportData').summary.profit_factor : 'no data';\n",
+    )
+    assert result == {"topLevelError": None, "loading": "none", "content": "block", "factor": None}
+
+
 def test_the_chart_page_shell_asks_for_its_layout_and_frames_beside_its_address():
     """page.html already uses relative addresses: under /s/<id>/ they are its own."""
     result = _run(
