@@ -3847,3 +3847,388 @@ out.close = legend('oi-c');
     assert result["topLevelError"] is None
     assert result["format"] is True
     assert result["close"] == "C 3,900.80"
+
+
+# ---------------------------------------------------------------------------
+# v1.4.0 Part 5 — the pages under a path; the manual backtest's panel
+# ---------------------------------------------------------------------------
+# The chart and report pages open `ws` beside their own address, so they work under
+# a manual backtest's /s/<id>/ as at a server's root.  The panel lists the backtests,
+# the venue's symbols and a new backtest's form, and asks the server for the rest.
+
+PANEL_HTML = ROOT / "src" / "AlgoTradeKit" / "manual" / "static" / "panel.html"
+
+_SOCKET_URLS = """
+ctx.__wsUrls = [];
+ctx.WebSocket = function (url) {
+  ctx.__wsUrls.push(url);
+  return {readyState: 0, send() {}, close() {}};
+};
+"""
+
+
+@pytest.mark.parametrize(
+    ("path", "search", "url"),
+    [
+        ("/", "", "ws://vps.example:9100/ws"),
+        ("/view", "?view=v2&key=k", "ws://vps.example:9100/ws?view=v2&key=k"),
+        ("/s/ab12cd34/", "", "ws://vps.example:9100/s/ab12cd34/ws"),
+        (
+            "/s/ab12cd34/view",
+            "?view=v1&key=s%203",
+            "ws://vps.example:9100/s/ab12cd34/ws?view=v1&key=s+3",
+        ),
+    ],
+)
+def test_the_chart_page_opens_its_socket_beside_its_own_address(path, search, url):
+    result = _run(
+        CHART_HTML,
+        "out.urls = ctx.__wsUrls;",
+        extra_globals=_SOCKET_URLS
+        + f"ctx.location.pathname = {json.dumps(path)};"
+        + f"ctx.location.search = {json.dumps(search)};",
+    )
+    assert result["topLevelError"] is None
+    assert result["urls"] == [url]
+
+
+@pytest.mark.parametrize(
+    ("path", "url"),
+    [
+        ("/", "ws://vps.example:9100/ws"),
+        ("/s/ab12cd34/report/", "ws://vps.example:9100/s/ab12cd34/report/ws"),
+    ],
+)
+def test_the_report_opens_its_socket_beside_its_own_address(path, url):
+    result = _run(
+        REPORT_HTML,
+        "out.urls = ctx.__wsUrls;",
+        extra_globals=_SOCKET_URLS + f"ctx.location.pathname = {json.dumps(path)};",
+    )
+    assert result["topLevelError"] is None
+    assert result["urls"] == [url]
+
+
+def test_the_chart_page_shell_asks_for_its_layout_and_frames_beside_its_address():
+    """page.html already uses relative addresses: under /s/<id>/ they are its own."""
+    result = _run(
+        PAGE_HTML,
+        """
+await new Promise(r => setTimeout(r, 20));
+out.asked = ctx.__fetched;
+out.frames = queryAll('iframe').map(f => f.src);
+""",
+        extra_globals="""
+ctx.__fetched = [];
+ctx.fetch = async url => { ctx.__fetched.push(url);
+  return {json: async () => ({title: 'XAUUSD', rows: [['v1']],
+                              views: [{id: 'v1', title: 'XAUUSD 1m'}]})}; };
+ctx.location.pathname = '/s/ab12cd34/';
+""",
+    )
+    assert result["topLevelError"] is None
+    assert result["asked"] == ["layout"]
+    assert result["frames"] == ["view?view=v1&chrome=compact&title=XAUUSD%201m"]
+
+
+_PANEL_HARNESS = """
+ctx.__wsUrls = [];
+ctx.__sent = [];
+ctx.WebSocket = function (url) {
+  ctx.__wsUrls.push(url);
+  return {readyState: 1, send(m) { ctx.__sent.push(JSON.parse(m)); }, close() {}};
+};
+ctx.__confirms = [];
+ctx.__confirmAnswer = true;
+ctx.confirm = text => { ctx.__confirms.push(text); return ctx.__confirmAnswer; };
+ctx.__prompts = [];
+ctx.__promptAnswer = null;
+ctx.prompt = (text, value) => { ctx.__prompts.push([text, value]); return ctx.__promptAnswer; };
+"""
+
+_HELLO = {
+    "type": "hello",
+    "edit": True,
+    "venue": {
+        "name": "metatrader",
+        "server": "Alpari-MT5-Demo",
+        "label": "MetaTrader · Alpari-MT5-Demo",
+        "metatrader": True,
+    },
+    "folder": "/home/me/manual_backtests",
+    "strategy": None,
+    "defaults": {
+        "history_days": 30,
+        "balance": 10000,
+        "leverage": 100,
+        "commission": "per_lot",
+        "ticks": ["venue", "candles"],
+        "venue_ask": True,
+        "today": "2026-12-06",
+    },
+}
+
+_LIST = {
+    "type": "list",
+    "backtests": [
+        {
+            "name": "XAUUSD 2026-11-03 to 2026-11-05",
+            "id": "ab12cd34",
+            "symbol": "XAUUSD",
+            "venue": "MetaTrader · Alpari-MT5-Demo",
+            "other_venue": False,
+            "start": "2026-11-03",
+            "end": "2026-11-05",
+            "clock": "2026-11-03 14:59",
+            "trades": 1,
+            "net": 60.0,
+            "currency": "USD",
+            "opened": 1796600000000,
+            "created": 1796500000000,
+            "open": True,
+            "busy": None,
+        },
+        {
+            "name": "BTCUSDT 2026-12-06 10-13 UTC",
+            "id": None,
+            "symbol": "BTCUSDT",
+            "venue": "Binance spot",
+            "other_venue": True,
+            "start": "2026-12-06",
+            "end": "2026-12-06",
+            "clock": "not started",
+            "trades": 0,
+            "net": -12.5,
+            "currency": "USDT",
+            "opened": None,
+            "created": 1796400000000,
+            "open": False,
+            "busy": None,
+        },
+    ],
+}
+
+
+def _panel(body: str, extra_globals: str = "") -> dict:
+    """Run *body* on the panel; ``msg(m)`` hands the page a message from the server."""
+    helper = "const msg = m => ev('handleMsg(' + JSON.stringify(m) + ')');\n"
+    return _run(PANEL_HTML, helper + body, extra_globals=_PANEL_HARNESS + extra_globals)
+
+
+def test_the_panel_lists_the_backtests_with_their_links_and_actions():
+    result = _panel(
+        f"""
+msg({json.dumps(_HELLO)});
+msg({json.dumps(_LIST)});
+out.rows = document.getElementById('rows').innerHTML;
+out.empty = document.getElementById('empty').hidden;
+out.form = document.getElementById('sec-new').hidden;
+out.looker = document.getElementById('looker').hidden;
+out.venue = document.getElementById('venue').textContent;
+""",
+        extra_globals="ctx.location.search = '?key=s%203';",
+    )
+    assert result["topLevelError"] is None
+    rows = result["rows"]
+    open_row, other_row = rows.split("</tr>")[:2]
+    assert 'href="/s/ab12cd34/?key=s%203"' in open_row  # the key goes with the links
+    assert 'href="/s/ab12cd34/report/?key=s%203"' in open_row
+    assert 'data-act="open"' not in open_row  # it is open already
+    assert 'data-act="extend"' in open_row and 'data-act="delete"' in open_row
+    assert "+60.00 USD" in open_row and "2026-11-03 14:59" in open_row
+    assert 'data-act="open" data-name="BTCUSDT 2026-12-06 10-13 UTC"' in other_row
+    assert "on Binance spot" in other_row and "-12.50 USDT" in other_row and "never" in other_row
+    assert (result["empty"], result["form"], result["looker"]) == (True, False, True)
+    assert result["venue"] == "MetaTrader · Alpari-MT5-Demo"
+
+
+def test_a_panel_without_the_key_only_looks():
+    hello = dict(_HELLO, edit=False)
+    result = _panel(f"""
+msg({json.dumps(hello)});
+msg({json.dumps(_LIST)});
+out.rows = document.getElementById('rows').innerHTML;
+out.form = document.getElementById('sec-new').hidden;
+out.looker = document.getElementById('looker').hidden;
+""")
+    assert result["topLevelError"] is None
+    assert "data-act=" not in result["rows"]  # no button at all
+    assert 'href="/s/ab12cd34/"' in result["rows"]  # the links stay
+    assert (result["form"], result["looker"]) == (True, False)
+
+
+def test_the_panels_socket_carries_its_key():
+    result = _panel("out.urls = ctx.__wsUrls;", extra_globals="ctx.location.search = '?key=a%20b';")
+    assert result["urls"] == ["ws://vps.example:9100/ws?key=a%20b"]
+
+
+def test_the_form_sends_a_new_backtest():
+    result = _panel(f"""
+msg({json.dumps(_HELLO)});
+msg({json.dumps({"type": "symbol", "symbol": "XAUUSD", "description": "Gold (Spot)",
+                       "digits": 2, "currency": "USD", "volume_min": 0.01, "volume_step": 0.01,
+                       "spread": 0.1, "commission": 0.0,
+                       "text": "XAUUSD — Gold (Spot): 2 digits"})});
+const v = (id, value) => {{ document.getElementById(id).value = value; }};
+v('f-start', '2026-11-03'); v('f-end', '2026-11-05'); v('f-spread', '0.30');
+document.getElementById('f-venue-ask').checked = true;
+fire('click', {{dataset: {{act: 'create'}}}});
+out.sent = ctx.__sent.filter(m => m.type === 'create');
+out.spec = document.getElementById('spec').textContent;
+out.currency = document.getElementById('f-currency').textContent;
+out.unit = document.getElementById('f-commission-unit').textContent;
+""")
+    assert result["topLevelError"] is None
+    assert result["sent"] == [
+        {
+            "type": "create",
+            "symbol": "XAUUSD",
+            "start": "2026-11-03",
+            "end": "2026-11-05",
+            "history_days": 30,
+            "balance": 10000,
+            "leverage": 100,
+            "spread": 0.3,
+            "commission": 0,
+            "ticks": "venue",
+            "venue_ask": True,
+            "size_mode": "lots",
+            "size_value": 0.01,
+            "strategy_on_charts": False,
+        }
+    ]
+    assert result["spec"] == "XAUUSD — Gold (Spot): 2 digits"
+    assert (result["currency"], result["unit"]) == ("USD", "per lot, round turn")
+
+
+def test_the_forms_defaults_never_overwrite_what_was_typed():
+    result = _panel(f"""
+document.getElementById('f-balance').value = '25000';
+msg({json.dumps(_HELLO)});
+msg({json.dumps(_HELLO)});
+out.balance = document.getElementById('f-balance').value;
+out.history = document.getElementById('f-history').value;
+out.start = document.getElementById('f-start').value;
+out.end = document.getElementById('f-end').value;
+""")
+    assert (result["balance"], result["history"]) == ("25000", "30")
+    assert (result["start"], result["end"]) == ("2026-11-29", "2026-12-05")
+
+
+def test_a_refusal_shows_beside_the_form_or_above_the_list():
+    result = _panel(f"""
+msg({json.dumps(_HELLO)});
+msg({{type: 'refused', about: 'create', text: 'Pick a symbol first.'}});
+out.form = document.getElementById('form-msg').textContent;
+msg({{type: 'refused', about: 'rename', text: 'A name cannot start with _ or a dot.'}});
+out.notice = document.getElementById('notice').textContent;
+out.shown = document.getElementById('notice').hidden;
+""")
+    assert result["form"] == "Pick a symbol first."
+    assert (result["notice"], result["shown"]) == ("A name cannot start with _ or a dot.", False)
+
+
+def test_the_symbols_are_grouped_and_the_ones_shown_are_asked_for_first():
+    symbols = {
+        "type": "symbols",
+        "groups": "path",
+        "read": 2,
+        "total": 4,
+        "done": False,
+        "error": None,
+        "symbols": [
+            ["EURUSD", "Euro vs US Dollar", "Forex\\Fx Majors"],
+            ["US30", "", None],
+            ["XAGUSD", "", None],
+            ["XAUUSD", "Gold (Spot)", "Metals\\Spot Metals"],
+        ],
+    }
+    result = _panel(f"""
+msg({json.dumps(_HELLO)});
+msg({json.dumps(symbols)});
+const html = () => document.getElementById('sym-results').innerHTML;
+const heads = () => [...html().matchAll(/class="grp">([^<]*)</g)].map(m => m[1]);
+out.heads = heads();
+out.status = document.getElementById('sym-status').textContent;
+document.getElementById('f-search').value = 'xa';
+ev('renderSymbols()');
+out.narrowed = heads();
+await new Promise(r => setTimeout(r, 400));
+out.asked = ctx.__sent.filter(m => m.type === 'search').map(m => m.names);
+msg({{type: 'symbols_update', symbols: [['XAGUSD', 'Silver', 'Metals\\\\Spot Metals']],
+           read: 3, total: 4, done: false}});
+out.after = heads();
+fire('click', {{dataset: {{act: 'pick', symbol: 'XAUUSD'}}}});
+out.picked = ctx.__sent.filter(m => m.type === 'pick');
+""")
+    assert result["topLevelError"] is None
+    assert result["heads"] == ["Forex\\Fx Majors", "Metals\\Spot Metals", "Group not read yet"]
+    assert result["status"] == (
+        "4 symbols — reading MetaTrader's groups: 2 of 4 (the ones shown first)"
+    )
+    assert result["narrowed"] == ["Metals\\Spot Metals", "Group not read yet"]
+    assert result["asked"][-1] == ["XAGUSD"]  # the one shown and not read yet
+    assert result["after"] == ["Metals\\Spot Metals"]
+    assert result["picked"] == [{"type": "pick", "symbol": "XAUUSD"}]
+
+
+def test_delete_asks_first_and_extend_asks_for_the_date():
+    result = _panel(f"""
+msg({json.dumps(_HELLO)});
+msg({json.dumps(_LIST)});
+const name = 'XAUUSD 2026-11-03 to 2026-11-05';
+ctx.__confirmAnswer = false;
+fire('click', {{dataset: {{act: 'delete', name}}}});
+ctx.__confirmAnswer = true;
+fire('click', {{dataset: {{act: 'delete', name}}}});
+ctx.__promptAnswer = ' 2026-11-06 ';
+fire('click', {{dataset: {{act: 'extend', name}}}});
+out.confirms = ctx.__confirms;
+out.prompts = ctx.__prompts;
+out.sent = ctx.__sent.filter(m => ['delete', 'extend'].includes(m.type));
+""")
+    assert result["topLevelError"] is None
+    assert (
+        result["confirms"]
+        == [
+            "Delete «XAUUSD 2026-11-03 to 2026-11-05»? It moves to manual_backtests/_deleted/.",
+        ]
+        * 2
+    )
+    assert result["prompts"] == [
+        [
+            "Extend «XAUUSD 2026-11-03 to 2026-11-05» to a later end date (YYYY-MM-DD, after "
+            "2026-11-05):",
+            "2026-11-05",
+        ]
+    ]
+    assert result["sent"] == [
+        {"type": "delete", "name": "XAUUSD 2026-11-03 to 2026-11-05"},
+        {"type": "extend", "name": "XAUUSD 2026-11-03 to 2026-11-05", "end": "2026-11-06"},
+    ]
+
+
+def test_the_jobs_show_their_progress():
+    jobs = {
+        "type": "jobs",
+        "jobs": [
+            {
+                "id": 1,
+                "kind": "open",
+                "title": "a",
+                "name": "XAUUSD 2026-11-03 to 2026-11-05",
+                "state": "running",
+                "text": "XAUUSD: 1m candles 2026-11 (1 of 2)",
+                "done": 1,
+                "total": 2,
+            },
+        ],
+    }
+    result = _panel(f"""
+msg({json.dumps(jobs)});
+out.html = document.getElementById('jobs').innerHTML;
+out.hidden = document.getElementById('sec-jobs').hidden;
+""")
+    assert result["hidden"] is False
+    assert "XAUUSD: 1m candles 2026-11 (1 of 2)" in result["html"]
+    assert "opening it" in result["html"] and 'style="width:50%"' in result["html"]
