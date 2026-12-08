@@ -37,6 +37,8 @@ import numpy as np
 
 from ..broker import Broker, BrokerError, SymbolInfo
 from ..data import TickData, ticks_between
+from ..data._download import is_final, symbol_folder, venue_folder
+from ..data._ticks import _day_path
 from ..simulate import (
     ORDER_MARKET,
     OpenPosition,
@@ -68,6 +70,9 @@ TICKS_CANDLES = "candles"
 
 _DAY = 86_400_000
 _HOUR = 3_600_000
+#: The order events a replay stops at (``SimulationStepper.order_events``): a fill,
+#: and an order cancelled at its fill for want of margin.
+_HALTS = ("filled", "cancelled")
 _INFO_FIELDS = tuple(f.name for f in fields(SymbolInfo) if f.name != "raw")
 
 
@@ -141,6 +146,9 @@ class ManualSession:
         self._remade: list[dict[str, Any]] = []
         self._ticked = False
         self._listeners: list[Callable[[], None]] = []
+        # The replay's stop at an order's fill or a close (Part 6, _replay_to)
+        self._halt = False
+        self._halted_at: int | None = None
 
         # The journal: the actions in force, the checks in force, and where the
         # replay stood (journal_state).  The account is made again up to its last
@@ -392,21 +400,18 @@ class ManualSession:
         tickets filled after *to_ms*.
         """
         with self._lock:
-            to = max(int(to_ms), self.start_ms - 1)
+            to, actions, positions = self._back_counts(to_ms)
             if to >= self._clock:
                 raise ValueError(
                     f"go_back: {_stamp(to)} is not before the replay's time {_stamp(self._clock)}."
                 )
-            actions = sum(1 for a in self._effective if a["at"] > to)
-            tickets = {t.trade_id for t in self._stepper.closed_trades if t.open_time > to}
-            tickets |= {p.trade_id for p in self._stepper.open_positions if p.open_time > to}
             self._write({"action": "back", "at": self._clock, "to": to})
             self._effective = [a for a in self._effective if a["at"] <= to]
             self._checks = [c for c in self._checks if c["at"] <= to]
             self._remake(to)
             self.save()
             self._tell()
-            return {"to": to, "actions": actions, "positions": len(tickets)}
+            return {"to": to, "actions": actions, "positions": positions}
 
     def extend(self, end_ms: int) -> None:
         """Move the end later; the start and everything done stay."""
@@ -487,6 +492,98 @@ class ManualSession:
             self._ready()
             self._stepper.cancel(ticket)
             self._write({"action": "cancel", "at": self._clock, "ticket": ticket})
+
+    # ------------------------------------------------------------------
+    # For the replay (``_replay``, v1.4.0 Part 6)
+    # ------------------------------------------------------------------
+
+    def _replay_to(self, to_ms: int, *, stop: bool = False) -> tuple[list, list[dict], bool]:
+        """
+        Play every tick up to *to_ms*, as :meth:`advance` does.  With *stop*, stop
+        at the first tick that fills an order, closes a position (all or part) or
+        cancels an order at its fill: the replay then stands at that tick.
+        Returns the trades closed, the order events (``SimulationStepper.
+        order_events``) and whether it stopped before *to_ms*.
+        """
+        with self._lock:
+            to = min(int(to_ms), self.end_ms)
+            if to <= self._clock:
+                return [], [], False
+            seen = len(self._stepper.order_events)
+            self._halt, self._halted_at = stop, None
+            try:
+                closed = self._feed(self._clock, to)
+            finally:
+                self._halt = False
+            halted, self._halted_at = self._halted_at, None
+            self._clock = halted if halted is not None else to
+            self._saver.soon()
+            return closed, list(self._stepper.order_events[seen:]), halted is not None
+
+    def _back_counts(self, to_ms: int) -> tuple[int, int, int]:
+        """Going back to *to_ms*: the time it goes to, and the actions and the
+        positions it would remove (the actions taken after it, the tickets filled
+        after it)."""
+        with self._lock:
+            to = max(int(to_ms), self.start_ms - 1)
+            actions = sum(1 for a in self._effective if a["at"] > to)
+            tickets = {t.trade_id for t in self._stepper.closed_trades if t.open_time > to}
+            tickets |= {p.trade_id for p in self._stepper.open_positions if p.open_time > to}
+            return to, actions, len(tickets)
+
+    def _ticks_ready(self, day: int) -> bool:
+        """Whether *day* (its midnight, ms) plays without a download: ticks made
+        from candles, a day already read, a day kept in the cache — or one that is
+        not over yet, which is read for the hours the replay reaches."""
+        with self._lock:
+            settings = self._settings
+            if settings["ticks"] != TICKS_VENUE:
+                return True
+            if any(key[0] == day for key in self._days):
+                return True
+            if not is_final(day + _DAY - 1):
+                return True
+            broker = self._broker
+            folder = (
+                self._cache_dir
+                / venue_folder(broker)
+                / symbol_folder(broker, settings["symbol"])
+                / "ticks"
+            )
+            return _day_path(folder, day).exists()
+
+    def _forming(self, minute: int, upto: int) -> tuple[float, float, float, float, int] | None:
+        """The bids played from *minute* to *upto* (both ms, one 1m candle's
+        span): its open, high, low, close and tick count, or ``None`` before its
+        first tick."""
+        with self._lock:
+            lo, hi = max(int(minute), self.start_ms), min(int(upto), self.end_ms)
+            if hi < lo:
+                return None
+            day = lo // _DAY * _DAY
+            ticks = self._ticks_of(day, max(day, self.start_ms), min(day + _DAY - 1, self.end_ms))
+            a = int(np.searchsorted(ticks.time, lo, side="left"))
+            b = int(np.searchsorted(ticks.time, hi, side="right"))
+            if a >= b:
+                return None
+            bids = ticks.bid[a:b]
+            return float(bids[0]), float(bids.max()), float(bids.min()), float(bids[-1]), b - a
+
+    def _next_tick(self, after: int) -> int | None:
+        """The time of the first tick after *after* (ms), up to the end; ``None``
+        when there is none."""
+        with self._lock:
+            start, end = self.start_ms, self.end_ms
+            day = (max(int(after), start - 1) + 1) // _DAY * _DAY
+            while day <= end:
+                d_lo, d_hi = max(day, start), min(day + _DAY - 1, end)
+                if d_lo <= d_hi:
+                    ticks = self._ticks_of(day, d_lo, d_hi)
+                    i = int(np.searchsorted(ticks.time, after, side="right"))
+                    if i < len(ticks.time):
+                        return int(ticks.time[i])
+                day += _DAY
+            return None
 
     # ------------------------------------------------------------------
     # Saving
@@ -670,11 +767,17 @@ class ManualSession:
         return ticks
 
     def _feed(self, lo: int, hi: int) -> list:
-        """Play the ticks after *lo* up to *hi*, a day at a time."""
+        """Play the ticks after *lo* up to *hi*, a day at a time.  Once nothing is
+        open or pending, no tick can change the account: only the last one is
+        played (it sets the price an order is placed at), and the days between
+        are not read at all."""
         closed: list = []
         start, end = self.start_ms, self.end_ms
         day = (lo + 1) // _DAY * _DAY
         while day <= hi:
+            if not self._stepper.open_positions and not self._stepper.orders:
+                self._last_tick(lo, hi, day)
+                break
             d_lo, d_hi = max(day, start), min(day + _DAY - 1, end)
             if d_lo <= d_hi:
                 ticks = self._ticks_of(day, d_lo, d_hi)
@@ -682,9 +785,27 @@ class ManualSession:
                 b = int(np.searchsorted(ticks.time, hi, side="right"))
                 if a < b:
                     closed.extend(self._play(ticks, a, b))
+                    if self._halted_at is not None:
+                        break
             day += _DAY
-        self._hours(hi)
+        self._hours(self._halted_at if self._halted_at is not None else hi)
         return closed
+
+    def _last_tick(self, lo: int, hi: int, first_day: int) -> None:
+        """Play the last tick after *lo* up to *hi*, looking from *hi*'s day back
+        to *first_day*."""
+        start, end = self.start_ms, self.end_ms
+        day = hi // _DAY * _DAY
+        while day >= first_day:
+            d_lo, d_hi = max(day, start), min(day + _DAY - 1, end)
+            if d_lo <= d_hi:
+                ticks = self._ticks_of(day, d_lo, d_hi)
+                a = int(np.searchsorted(ticks.time, lo, side="right"))
+                b = int(np.searchsorted(ticks.time, hi, side="right"))
+                if a < b:
+                    self._play(ticks, b - 1, b)
+                    return
+            day -= _DAY
 
     def _play(self, ticks: TickData, a: int, b: int) -> list:
         """Step ticks ``[a, b)``.  While nothing is open or pending only the last
@@ -699,11 +820,17 @@ class ManualSession:
             t = int(times[i])
             if t >= self._next_hour:
                 self._hours(t - 1)
+            seen = len(stepper.order_events)
             done = stepper.step({"timestamp": t, "bid": float(bids[i]), "ask": float(asks[i])})
             self._ticked = True
             if done:
                 closed.extend(done)
                 self._closed(done, t)
+            if self._halt and (
+                done or any(e["event"] in _HALTS for e in stepper.order_events[seen:])
+            ):
+                self._halted_at = t  # the replay stands at this tick
+                break
             i += 1
         return closed
 
