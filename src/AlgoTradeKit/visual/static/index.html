@@ -360,6 +360,9 @@ body.no-edit .il-btn.il-edit{opacity:.35;cursor:not-allowed}
     </svg>
     INDICATORS
   </button>
+  <!-- v1.4.0: a manual backtest's strategy on this chart -->
+  <button class="tb" id="strat-btn" onclick="toggleStrategy()" style="display:none;font-family:'Courier New',monospace;font-size:10px;letter-spacing:.05em"
+          title="The strategy's drawings and signals, as they stood at the replay's time">STRATEGY</button>
   <div class="tsep"></div>
   <div id="tf-wrap" style="display:none">
     <button class="tb" id="tf-btn" onclick="toggleTfMenu()" title="Timeframe — resampled in Python">1m</button>
@@ -1157,6 +1160,7 @@ function createPane(id,flex=3,label=''){
       _updateLastVals(param.seriesData);
       updateIndLegendValues(param);
       updateMagnetLabel();                     // v1.3.1: the magnet's own label, or none
+      markerTip(param);                        // v1.4.0: a strategy signal under the pointer
       postCrosshair(param);
     }
     syncCrosshair(id,param);
@@ -3966,10 +3970,13 @@ function ctxDelete(){
   ctxTargetId=null;
 }
 // Clear toolbar — only removes UNLOCKED drawings
-function clearDrawings(){
+function clearDrawings(all){
   const yours=[];
   Object.keys(drawings).forEach(k=>{
     if(drawings[k].locked||drawings[k].source==='ticket') return;   // v1.4.0: the ticket's stay
+    // v1.4.0: on a manual backtest's chart, one that may not be deleted (the
+    // strategy's, a trade's lines) stays too, unless the server clears the chart
+    if(!all&&serverReplay&&drawings[k].deletable===false) return;
     if(isViewerDrawing(drawings[k])) yours.push(k);
     delete drawings[k];
   });
@@ -5094,6 +5101,67 @@ function keepReplayView(was){
 }
 
 // ═══════════════════════════════════════════════════════════════
+//  THE STRATEGY ON THIS CHART (v1.4.0, a manual backtest's page)
+//  The backtest walks its strategy as a live session would; the server sends
+//  this chart the drawings as they stood at the replay's time and the signals
+//  whose candle has closed, as markers. The «STRATEGY» button is this chart's
+//  switch: there only when the backtest shows its strategy.
+// ═══════════════════════════════════════════════════════════════
+let strategyAvailable = false, strategyOn = false;
+let strategyMarkers = [];
+function renderStrategyButton(){
+  const b = document.getElementById('strat-btn');
+  if(!b) return;
+  b.style.display = strategyAvailable ? '' : 'none';
+  b.classList.toggle('on', strategyAvailable && strategyOn);
+}
+function toggleStrategy(){
+  if(!strategyAvailable) return;
+  if(!canEdit && refuseNoEdit()) return;
+  sendMsg({type: 'strategy', on: !strategyOn});
+}
+function markerOf(m){
+  // An exit is a small dot: its reason shows on pointing (a month of exits' words
+  // would bury a 1h chart)
+  if(m.kind === 'exit') return {time: m.time, position: 'aboveBar', shape: 'circle',
+                                color: '#e3b341', text: '', size: 0.6};
+  const buy = m.side === 'buy';
+  return {time: m.time, position: buy ? 'belowBar' : 'aboveBar',
+          shape: buy ? 'arrowUp' : 'arrowDown', color: buy ? '#26a69a' : '#ef5350', text: ''};
+}
+function applyMarkers(list){
+  strategyMarkers = Array.isArray(list) ? list.filter(m => m && Number.isFinite(m.time)) : [];
+  if(!mainSeries) return;
+  const sorted = strategyMarkers.slice().sort((a, b) => a.time - b.time);
+  try{ mainSeries.setMarkers(sorted.map(markerOf)); }catch{}
+  markerTip(null);
+}
+function markerText(m){
+  const p = v => v == null ? '—' : Number(v).toFixed(priceDigits());
+  if(m.kind === 'exit') return `Exit · ${m.reason || ''}${m.price != null ? ' · ' + p(m.price) : ''}`;
+  return `${m.side === 'buy' ? 'Buy' : 'Sell'} · entry ${p(m.entry)} · S/L ${p(m.stop)} · TP ${p(m.target)}`;
+}
+// Pointing at a signal's candle shows its entry, stop and target
+function markerTip(param){
+  let tip = document.getElementById('mk-tip');
+  const here = param && param.time != null && param.point
+    ? strategyMarkers.filter(m => m.time === param.time) : [];
+  if(!here.length){ if(tip) tip.style.display = 'none'; return; }
+  if(!tip){
+    tip = document.createElement('div');
+    tip.id = 'mk-tip';
+    tip.style.cssText = 'position:absolute;z-index:30;pointer-events:none;padding:3px 7px;'
+      + 'border-radius:4px;font-size:11px;font-family:Courier New,monospace;'
+      + 'background:var(--bg2,#161b22);color:var(--text,#e6edf3);border:1px solid var(--border,#30363d)';
+    document.getElementById('panes').appendChild(tip);
+  }
+  tip.textContent = here.map(markerText).join(' | ');
+  tip.style.left = (param.point.x + 14) + 'px';
+  tip.style.top = Math.max(0, param.point.y - 28) + 'px';
+  tip.style.display = '';
+}
+
+// ═══════════════════════════════════════════════════════════════
 //  THE ORDER TICKET'S LINES (v1.4.0, a manual backtest's page)
 //  «Place by lines» arms every chart of the page: the entry, the stop one
 //  ATR(14) of this chart away and the target at 2R follow the pointer, and a
@@ -5258,6 +5326,7 @@ function handleMsg(msg){
       (msg.indicators||[]).forEach(addIndicator);
       (msg.drawings||[]).forEach(d=>{ drawings[d.id]=d; });
       if(ticketLines.length) putTicketLines();            // v1.4.0: the ticket's stay
+      if(strategyMarkers.length) applyMarkers(strategyMarkers);
       enforceCandleLimit();   // server already trims; belt-and-braces
       redrawAll();
       if(serverReplay) keepReplayView(wasView); else fitAll();     // v1.4.0
@@ -5280,7 +5349,7 @@ function handleMsg(msg){
     case 'add_indicator':    addIndicator(msg.indicator); break;
     case 'add_drawing':      drawings[msg.drawing.id]=msg.drawing; redrawAll(); break;
     case 'remove_drawing':   delete drawings[msg.id]; if(selectedId===msg.id) selectedId=null; redrawAll(); break;
-    case 'clear_drawings':   clearDrawings(); break;
+    case 'clear_drawings':   clearDrawings(true); break;
     case 'update_drawing':
       if(drawings[msg.drawing.id]) Object.assign(drawings[msg.drawing.id],msg.drawing);
       redrawAll(); break;
@@ -5324,6 +5393,14 @@ function handleMsg(msg){
       break;
     case 'buttons':
       setProgramButtons(msg.buttons);
+      break;
+    case 'strategy_switch':                              // v1.4.0: a manual backtest's
+      strategyAvailable = msg.available === true;
+      strategyOn = msg.on === true;
+      renderStrategyButton();
+      break;
+    case 'markers':
+      applyMarkers(msg.markers);
       break;
     case 'edit_refused':
       // The program put the drawing back (an update_drawing came first)
