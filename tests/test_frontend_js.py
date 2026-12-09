@@ -4737,3 +4737,345 @@ out.plain = ctx.__toParent.filter(m => m.t === 'replay-key');
         {"view": "v1", "t": "replay-key", "key": "step"},
     ]
     assert result["plain"] == []
+
+
+# ---------------------------------------------------------------------------
+# v1.4.0 Part 7 — trading on a manual backtest's page: the toolbox, the order
+# ticket, «Place by lines», and the lines of every position and order
+# ---------------------------------------------------------------------------
+# The page as Part 6's tests open it, its replay at 14:07:12; the server's state
+# now carries the account, the positions, the orders and the last tick's quote.
+
+_TRADING = """
+tell({type: 'trading', symbol: 'XAUUSD', digits: 2, point: 0.01, contract: 100,
+      volume_min: 0.01, volume_step: 0.01, volume_max: 100, currency: 'USD', leverage: 100,
+      default_size: ['lots', 0.2]});
+const POSITION = {ticket: 1, time: $NOV3_1407 - 15000, side: 'buy', kind: 'limit', lots: 0.1,
+  lots_opened: 0.2, price: 3899.31, stop_loss: 3899.31,
+  targets: [[3901.31, 0.5], [3903.31, 1.0]], targets_hit: 1, rules: [true, false],
+  price_now: 3902.8, profit: 34.9, r: 0.8725};
+const ORDER = {ticket: 2, time: $NOV3_1407 - 5000, side: 'sell', kind: 'stop', lots: 0.3,
+  price: 3895.5, stop_loss: 3898.0, targets: [[3890.0, 1.0]], rules: [false, false],
+  expiry: null, price_now: 3899.83};
+const TRADED = Object.assign({}, STATE, {
+  quote: {bid: 3899.83, ask: 3900.13}, positions: [POSITION], orders: [ORDER],
+  account: {balance: 10020.0, equity: 10054.9, margin: 389.93, free_margin: 9664.97}});
+const asked = type => sock.sent.filter(m => m.type === type);
+const lastOf = type => { const a = asked(type); return a[a.length - 1]; };
+const tick = ms => new Promise(r => setTimeout(r, ms));
+"""
+
+
+def _trading(body: str) -> dict:
+    return _manual(_filled(_TRADING, NOV3_1407=_NOV3_1407) + body)
+
+
+def test_the_toolbox_is_built_from_the_replays_state():
+    result = _trading("""
+tell(TRADED);
+const rows = ev('tbRows');
+out.keys = Object.keys(rows);
+const cells = key => rows[key]._cells.map(c => c.textContent);
+out.position = cells('p1');
+out.order = cells('o2');
+out.hit = rows.p1._cells[6].className;
+out.profit = rows.p1._cells[10].className;
+out.foot = document.getElementById('tb-foot').textContent;
+out.buttons = [rows.p1._buttons.map(b => b.textContent), rows.o2._buttons.map(b => b.textContent)];
+tell(Object.assign({}, TRADED, {orders: []}));
+out.after = Object.keys(ev('tbRows'));
+""")
+    assert result["topLevelError"] is None
+    assert result["keys"] == ["p1", "o2"]
+    assert result["position"] == [
+        "#1", "11-03 14:06:57", "buy", "0.1 / 0.2", "3899.31", "3899.31",
+        "3901.31 · 50 %", "3903.31", "", "3902.80", "$34.90", "+0.87R", "",
+    ]  # fmt: skip
+    assert result["order"] == [
+        "#2", "11-03 14:07:07", "sell stop", "0.3", "3895.50", "3898.00", "3890.00", "", "",
+        "3899.83", "", "", "",
+    ]  # fmt: skip
+    assert result["hit"] == "tb-hit"  # TP1 reached: struck through
+    assert result["profit"] == "tb-pos"
+    assert result["foot"] == (
+        "Balance $10,020.00 · Equity $10,054.90 · Margin $389.93 · Free margin $9,664.97"
+    )
+    assert result["buttons"] == [["Modify…", "Close part…", "½", "✕"], ["Modify…", "✕"]]
+    assert result["after"] == ["p1"]
+
+
+def test_a_rows_buttons_and_dialogs_send_what_they_say():
+    result = _trading("""
+tell(TRADED);
+sent();
+const rows = ev('tbRows');
+rows.p1._buttons[2].onclick();                              // ½ of 0.1 lots
+rows.o2._buttons[1].onclick();                              // ✕ on an order cancels it
+rows.p1._buttons[1].onclick();                              // «Close part…»
+document.getElementById('dlg-amount').value = '30';         // 30 % of 0.1 → 0.03
+document.getElementById('dlg-ok').onclick();
+const part = lastOf('close');
+tell({type: 'refused', id: part.id, text: '0.03 lots is more than is open'});
+out.partError = document.getElementById('dlg-err').textContent;
+rows.p1._buttons[0].onclick();                              // «Modify…»: TP1 was reached
+out.tp1Disabled = document.getElementById('dlg-tp1').disabled === true;
+document.getElementById('dlg-sl').value = '3900.00';
+document.getElementById('dlg-tp2').value = '3904.00';
+document.getElementById('dlg-ok').onclick();
+const modify = lastOf('modify');
+tell({type: 'done', id: modify.id, action: 'modify', ticket: 1});
+out.closed = !document.getElementById('dlg-veil').classList.contains('open');
+out.sent = sent().map(m => { const c = Object.assign({}, m); delete c.id; return c; });
+""")
+    assert result["topLevelError"] is None
+    assert result["sent"] == [
+        {"type": "close", "ticket": 1, "lots": 0.05},
+        {"type": "cancel", "ticket": 2},
+        {"type": "close", "ticket": 1, "lots": 0.03},
+        {"type": "modify", "ticket": 1, "changes": {
+            "stop_loss": 3900.0, "targets": [[3904.0, 1]],
+            "stop_to_entry_after_tp1": True, "stop_to_tp1_after_tp2": False}},
+    ]  # fmt: skip
+    assert result["partError"] == "0.03 lots is more than is open"
+    assert result["tp1Disabled"] is True
+    assert result["closed"] is True
+
+
+def test_half_and_double_keep_lots_on_the_step_and_the_rest_halve_and_double():
+    result = _trading("""
+const size = () => document.getElementById('tk-size').value;
+out.start = [document.getElementById('tk-size-m').value, size()];
+ev('tkSize')(0.5); out.half = size();
+ev('tkSize')(0.5); ev('tkSize')(0.5); ev('tkSize')(0.5); out.floor = size();   // 0.01 at least
+ev('tkSize')(2); ev('tkSize')(2); out.double = size();
+document.getElementById('tk-size').value = '0.03';
+ev('tkSize')(0.5); out.odd = size();                                          // down to the step
+document.getElementById('tk-size-m').value = 'risk_percent';
+document.getElementById('tk-size').value = '1';
+ev('tkSize')(0.5); out.risk = size();
+ev('tkSize')(2); ev('tkSize')(2); out.risk2 = size();
+""")
+    assert result["topLevelError"] is None
+    assert result["start"] == ["lots", "0.2"]
+    assert result["half"] == "0.1"
+    assert result["floor"] == "0.01"
+    assert result["double"] == "0.04"
+    assert result["odd"] == "0.01"
+    assert (result["risk"], result["risk2"]) == ("0.5", "2")
+
+
+def test_the_ticket_shows_the_servers_preview_or_its_refusal():
+    result = _trading("""
+tell(TRADED);
+await tick(5);
+sent();
+document.getElementById('tk-sl').value = '3897.13';
+document.getElementById('tk-tp1').value = '2';
+document.getElementById('tk-tp1-u').value = 'R';
+ev('tkChanged')();
+await tick(200);
+const ask = lastOf('preview');
+out.order = Object.assign({}, ask.order);
+tell({type: 'preview', id: ask.id, entry: 3900.13, lots: 0.2, target_lots: [null],
+      margin: 780.03, commission: 0, risk: 60.0, target_r: [2.0], balance: 10020.0});
+out.preview = document.getElementById('tk-preview').textContent;
+out.place = document.getElementById('tk-place').textContent;
+document.getElementById('tk-size').value = '0.015';
+ev('tkChanged')();
+await tick(200);
+const second = lastOf('preview');
+tell({type: 'preview', id: second.id,
+      refused: '0.015 lots is not a multiple of the lot step 0.01'});
+out.refused = [document.getElementById('tk-preview').textContent,
+               document.getElementById('tk-preview').classList.contains('bad')];
+""")
+    assert result["topLevelError"] is None
+    assert result["order"] == {
+        "side": "buy", "kind": "market", "price": None, "size": ["lots", 0.2],
+        "stop_loss": 3897.13, "targets": [[3906.13, 1]], "stop_to_entry_after_tp1": False,
+        "stop_to_tp1_after_tp2": False, "expiry": None,
+    }  # fmt: skip
+    assert result["preview"] == ("0.2 lots · risk $60.00 (0.60 %) · margin $780.03 · TP1 2.00R")
+    assert result["place"] == "Buy 0.2"
+    assert result["refused"] == ["0.015 lots is not a multiple of the lot step 0.01", True]
+
+
+def test_place_by_lines_arms_the_charts_and_the_ticket_and_the_lines_follow_each_other():
+    result = _trading("""
+tell(TRADED);
+sent(); clearAll();
+ev('tkKind')('limit');
+ev('tkLinesArm')();
+const atr = lastOf('atr');
+tell({type: 'atr', id: atr.id, atr: {v1: 1.53, v2: 5.85}, clock: STATE.clock});
+out.armed = ['v1', 'v2'].map(id => win(id)._posted.filter(m => m.t === 'lines-arm')
+                                                .map(m => [m.side, m.atr]));
+clearAll();
+fromFrame('v2', {t: 'lines-placed', price: 3896.5});          // a click on the 15m chart
+const fields = () => ['tk-price', 'tk-sl', 'tk-tp1'].map(id => document.getElementById(id).value);
+out.placed = [ev('tk.kind'), ...fields()];
+out.disarmed = win('v1')._posted.map(m => m.t);
+const linesOf = id => {
+  const p = win(id)._posted.filter(m => m.t === 'lines-set');
+  return p.length ? p[p.length - 1].lines.map(l => [l.which, l.price]) : null;
+};
+out.lines = linesOf('v2');
+fromFrame('v2', {t: 'lines-moved', which: 'entry', price: 3902.0});   // over the ask: a stop
+out.crossed = [ev('tk.kind'), document.getElementById('tk-price').value, linesOf('v2')[0]];
+fromFrame('v2', {t: 'lines-moved', which: 'sl', price: 3896.0});
+out.stop = document.getElementById('tk-sl').value;
+document.getElementById('tk-tp1').value = '3910.00';                    // typed: the line moves
+ev('tkChanged')();
+out.typed = linesOf('v2');
+fromFrame('v1', {t: 'lines-moved', which: 'sl', price: 1});              // not the chart's lines
+out.ignored = document.getElementById('tk-sl').value;
+sent();
+fire('keydown', {tagName: 'DIV', id: ''}, {key: 'Enter', preventDefault() {}});
+out.placedOrder = Object.assign({}, lastOf('place').order);
+fromFrame('v2', {t: 'ticket-key', key: 'escape'});
+out.cleared = [ev('tk.lines'), win('v2')._posted.some(m => m.t === 'lines-clear')];
+""")
+    assert result["topLevelError"] is None
+    assert result["armed"] == [[["buy", 1.53]], [["buy", 5.85]]]
+    assert result["placed"] == ["limit", "3896.50", "3890.65", "3908.20"]
+    assert result["disarmed"] == ["lines-disarm"]
+    assert result["lines"] == [["entry", 3896.5], ["sl", 3890.65], ["tp1", 3908.2]]
+    assert result["crossed"] == ["stop", "3902.00", ["entry", 3902.0]]
+    assert result["stop"] == "3896.00"
+    assert result["typed"] == [["entry", 3902.0], ["sl", 3896.0], ["tp1", 3910.0]]
+    assert result["ignored"] == "3896.00"
+    assert result["placedOrder"]["kind"] == "stop"
+    assert result["placedOrder"]["price"] == 3902.0
+    assert result["placedOrder"]["stop_loss"] == 3896.0
+    assert result["placedOrder"]["targets"] == [[3910.0, 1]]
+    assert result["cleared"] == [None, True]
+
+
+def test_a_chart_with_too_few_candles_puts_the_stop_one_percent_away_and_says_so():
+    result = _trading("""
+tell(TRADED);
+ev('tkKind')('limit');
+ev('tkLinesArm')();
+const atr = lastOf('atr');
+tell({type: 'atr', id: atr.id, atr: {v1: null, v2: 5.85}, clock: STATE.clock});
+fromFrame('v1', {t: 'lines-placed', price: 3950.0});        // over the ask: a buy stop
+out.fields = [ev('tk.kind'), document.getElementById('tk-sl').value,
+              document.getElementById('tk-tp1').value];
+out.msg = document.getElementById('tk-msg').textContent;
+""")
+    assert result["topLevelError"] is None
+    assert result["fields"] == ["stop", "3910.50", "4029.00"]
+    assert result["msg"] == "Not enough candles on this chart for ATR(14): the stop is 1 % away."
+
+
+def test_a_page_without_the_key_trades_nothing():
+    result = _trading("""
+tell(TRADED);
+tell({type: 'access', edit: false});
+sent();
+ev('tkPlace')();
+ev('tbRows').p1._buttons[3].onclick();
+ev('tkLinesArm')();
+out.sent = sent();
+out.said = text('mb-status');
+""")
+    assert result["topLevelError"] is None
+    assert result["sent"] == []
+    assert result["said"] == "This page only looks: open it with its key."
+
+
+# The chart's side: a trade's lines are the program's, dragged with the key; the
+# ticket's lines are the page's and never reach the server.
+
+_TRADE_LINE = (
+    "{type: 'hline', id: 't1_sl', price: 3897.31, color: '#ef5350', lineWidth: 1, "
+    "lineStyle: 0, label: '#1 S/L', labelAlign: 'left', locked: false, source: 'server', "
+    "editable: ['price'], deletable: false}"
+)
+
+
+def test_a_dragged_stop_line_sends_its_change_to_the_server():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init({drawings: [LINE]});
+ctx.__sent.length = 0;
+const d = ev('drawings')['t1_sl'];
+out.editable = [ev('mayChange')(d), ev('handleAxes')(d, 'body')];
+d.price = 3896.8;                                      // where the drag left it
+ev('dragState = {id: "t1_sl"}');
+fire('mouseup', document);
+out.sent = ctx.__sent.slice();
+""".replace("LINE", _TRADE_LINE),
+        extra_globals=_REPLAY_CHART,
+    )
+    assert result["topLevelError"] is None
+    assert result["editable"] == [True, {"price": True, "time": False, "move": False}]
+    assert result["sent"] == [{"type": "drawing_updated", "drawing": {
+        "type": "hline", "id": "t1_sl", "price": 3896.8, "color": "#ef5350", "lineWidth": 1,
+        "lineStyle": 0, "label": "#1 S/L", "labelAlign": "left", "locked": False,
+        "source": "server", "editable": ["price"], "deletable": False}}]  # fmt: skip
+
+
+def test_the_tickets_lines_are_the_pages_and_outlive_a_whole_new_chart():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init();
+ctx.__sent.length = 0; ctx.__toParent.length = 0;
+const shell = ev('window.parent');
+const tell = data => fire('message', null, {source: shell, data});
+tell({t: 'lines-set', lines: [
+  {which: 'entry', price: 3896.5, label: 'Buy limit', color: '#58a6ff', drag: true},
+  {which: 'sl', price: 3890.65, label: 'S/L', color: '#ef5350', drag: true}]});
+const mine = () => Object.values(ev('drawings')).filter(d => d.source === 'ticket')
+                         .map(d => [d.id, d.price]);
+out.drawn = mine();
+init();                                                 // a Go to sends the chart whole
+out.kept = mine();
+const sl = ev('drawings')['ticket_sl'];
+sl.price = 3891.0;
+ev('dragState = {id: "ticket_sl"}');
+fire('mouseup', document);
+out.toPage = ctx.__toParent.filter(m => m.t === 'lines-moved');
+out.toServer = ctx.__sent.slice();
+ev('clearDrawings')();
+out.afterClear = mine();
+tell({t: 'lines-clear'});
+out.gone = mine();
+""",
+        extra_globals=_EMBED + _REPLAY_CHART,
+    )
+    assert result["topLevelError"] is None
+    assert result["drawn"] == [["ticket_entry", 3896.5], ["ticket_sl", 3890.65]]
+    assert result["kept"] == result["drawn"]
+    assert result["toPage"] == [{"view": "v2", "t": "lines-moved", "which": "sl", "price": 3891.0}]
+    assert result["toServer"] == []
+    assert result["afterClear"] == [["ticket_entry", 3896.5], ["ticket_sl", 3891.0]]
+    assert result["gone"] == []
+
+
+def test_an_armed_chart_shows_the_lines_under_the_pointer_and_a_click_tells_the_page():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init();
+ctx.__toParent.length = 0;
+const shell = ev('window.parent');
+fire('message', null, {source: shell, data: {t: 'lines-arm', side: 'sell', kind: 'limit',
+                                             atr: 2.0, quote: {bid: 3905, ask: 3905.3}}});
+out.armed = ev('ticketArm') !== null && document.body._cls.has('ticket-arm');
+const lines = ev('ticketArmLines')(3910);
+out.ghost = lines.map(l => [l.which, l.price]);
+ev('fromXY = () => ({time: 1793714640, price: 3910})');  // the pointer's place, magnet or not
+ev('ticketArmClick')(10, 10);
+out.toPage = ctx.__toParent.filter(m => m.t === 'lines-placed');
+out.disarmed = ev('ticketArm') === null;
+""",
+        extra_globals=_EMBED + _REPLAY_CHART,
+    )
+    assert result["topLevelError"] is None
+    assert result["armed"] is True
+    assert result["ghost"] == [["entry", 3910], ["sl", 3912.0], ["tp1", 3906.0]]
+    assert result["toPage"] == [{"view": "v2", "t": "lines-placed", "price": 3910}]
+    assert result["disarmed"] is True
