@@ -28,6 +28,13 @@ session and the charts are only ever touched by it.
 
 The charts, their arrangement on a wide screen, their indicators and the
 viewer's drawings are kept in ``charts.json`` beside ``session.json``.
+
+Trading (Part 7) goes through the same thread: the page's ticket and toolbox
+place, change, close and cancel (``ManualSession``), the ticket is told what an
+order would be before it is placed (``ManualSession.preview``), and every chart
+shows each position's and order's lines, which a page with the key drags.  A
+market order or a close by hand given while the replay is paused fills at once:
+the replay plays to the next tick (Q7.5 b).
 """
 
 from __future__ import annotations
@@ -43,18 +50,35 @@ from datetime import datetime, timezone
 from typing import Any
 
 from ..data._utils import TIMEFRAME_MS, normalize_timeframe
+from ..simulate import ORDER_MARKET
 from ._charts import (
     DAY,
     MIN,
     TIMEFRAMES,
     Candles,
     ChartFeed,
+    _Drawn,
     bucket_length,
     bucket_start,
 )
-from ._journal import Saver, read_json, write_json
+from ._journal import JOURNAL_FILE, Saver, read_json, read_lines, write_json
 from ._server import ChartView, page_channel
 from ._session import TICKS_VENUE
+from ._trading import (
+    changes_from,
+    chart_atr,
+    history_rows,
+    is_trade_line,
+    journal_rows,
+    line_change,
+    lots_or_none,
+    order_from,
+    order_row,
+    position_row,
+    reason_text,
+    ticket_of,
+    trade_lines,
+)
 
 log = logging.getLogger("algotradekit.manual.replay")
 
@@ -84,6 +108,12 @@ _EDITS = frozenset(
         "remove_chart",
         "arrange",
         "sizes",
+        "place",
+        "preview",
+        "atr",
+        "modify",
+        "close",
+        "cancel",
     }
 )
 _DRAWING_MESSAGES = ("drawing_updated", "drawing_deleted", "drawing_lock_changed")
@@ -134,6 +164,11 @@ class Replay:
         self._queue: queue.Queue = queue.Queue()
         self._thread: threading.Thread | None = None
         self._stopped = False
+        # Trading (Part 7): every chart's trade lines as last put, and what the
+        # toolbox's History and Journal were last sent of
+        self._lines: dict[str, dict] = {}
+        self._trades_sent: tuple | None = None
+        self._journal_sent = -1
 
     # ------------------------------------------------------------------
     # Made, started, stopped (any thread but the replay's own)
@@ -179,6 +214,8 @@ class Replay:
         if not (self.session.path / CHARTS_FILE).exists():
             self._saver.soon()
         self._ahead()
+        self._send_trading()
+        self._trades_changed()
         self._state()
 
     def start(self) -> None:
@@ -234,15 +271,16 @@ class Replay:
             if item is not None:
                 kind, args = item
                 reply = args[-1] if kind == "page" else None
+                asked = args[0] if kind == "page" else None
                 try:
                     self._handle(kind, *args)
                 except _Refused as refused:
                     if reply is not None:
-                        reply({"type": "refused", "text": str(refused)})
+                        reply(_answer({"type": "refused", "text": str(refused)}, asked))
                 except Exception as exc:  # a venue's error, in its own words
                     log.warning("manual backtest %s: %s failed: %s", self.bid, kind, exc)
                     if reply is not None:
-                        reply({"type": "refused", "text": _words(exc)})
+                        reply(_answer({"type": "refused", "text": _words(exc)}, asked))
                     else:
                         self._pause(_words(exc))
                         self._state()
@@ -312,9 +350,144 @@ class Replay:
             self._arrange(message)
         elif kind == "sizes":
             self._set_sizes(message.get("sizes"))
+        elif kind == "preview":
+            self._preview(message, reply)
+            return
+        elif kind == "atr":
+            atrs = {vid: chart_atr(feed._hist) for vid, feed in self.feeds.items()}
+            reply(_answer({"type": "atr", "atr": atrs, "clock": self.session.clock}, message))
+            return
+        elif kind in ("place", "modify", "close", "cancel"):
+            self._trade(kind, message, reply)
         else:
             return
         self._state()
+
+    # ------------------------------------------------------------------
+    # Trading (Part 7)
+    # ------------------------------------------------------------------
+
+    def _preview(self, message: dict, reply: Callable[[dict], None]) -> None:
+        """What the ticket's order would be: the engine's numbers, or its refusal
+        (shown under the ticket, not as a passing word)."""
+        out: dict[str, Any] = {"type": "preview"}
+        try:
+            numbers = self.session.preview(order_from(message.get("order")))
+        except ValueError as exc:  # OrderRefused is one
+            out["refused"] = str(exc)
+        else:
+            out.update(numbers)
+            out["balance"] = self.session.balance
+        reply(_answer(out, message))
+
+    def _trade(self, kind: str, message: dict, reply: Callable[[dict], None]) -> None:
+        """An order placed, changed, closed or cancelled from the page."""
+        session = self.session
+        market = False
+        try:
+            if kind == "place":
+                order = order_from(message.get("order"))
+                ticket = session.place(order)
+                market = order.kind == ORDER_MARKET
+            else:
+                ticket = ticket_of(message.get("ticket"))
+                if kind == "modify":
+                    session.modify(ticket, **changes_from(message.get("changes")))
+                elif kind == "close":
+                    session.close(ticket, lots_or_none(message.get("lots")))
+                    market = True
+                else:
+                    session.cancel(ticket)
+        except ValueError as exc:  # OrderRefused is one
+            raise _Refused(str(exc)) from None
+        reply(_answer({"type": "done", "action": kind, "ticket": ticket}, message))
+        if market and not self.playing:
+            self._step(STEP_TICK)  # it fills at the next tick: play to it now (Q7.5 b)
+        self._trades_changed()
+
+    def _trades_changed(self) -> None:
+        """Each chart's trade lines, and the toolbox's History and Journal, as the
+        session stands now (each sent only when it changed)."""
+        session = self.session
+        lines = trade_lines(session.positions, session.orders, self.digits)
+        if lines != self._lines:
+            for feed in self.feeds.values():
+                self._put_lines(feed, self._lines, lines)
+            self._lines = lines
+        trades = session.trades
+        mark = (len(trades), trades[-1].close_time if trades else None)
+        if mark != self._trades_sent:
+            self._trades_sent = mark
+            self.owner._server.send(
+                page_channel(self.bid), {"type": "history", "trades": history_rows(trades)}
+            )
+        count = session._journal_count
+        if count != self._journal_sent:
+            self._journal_sent = count
+            try:
+                records, _cut = read_lines(session.path / JOURNAL_FILE)
+            except (OSError, ValueError) as exc:
+                log.warning("manual backtest %s: the journal: %s", self.bid, exc)
+                records = []
+            rows = journal_rows(records, self.digits, session.settings.get("currency"))
+            self.owner._server.send(page_channel(self.bid), {"type": "journal", "lines": rows})
+
+    def _put_lines(self, feed: ChartFeed, old: dict[str, dict], new: dict[str, dict]) -> None:
+        chart = feed.chart
+        for lid in old.keys() - new.keys():
+            chart.remove_drawing(lid)
+        for lid, line in new.items():
+            was = old.get(lid)
+            if was is None:
+                chart._add_drawing(_Drawn(dict(line)))
+            elif was != line:
+                chart.update_drawing(lid, **line)
+
+    def _line_moved(self, feed: ChartFeed, kind: str, did: str, message: dict) -> None:
+        """A trade's line dragged on a chart: the order or the position changes
+        (the journal records it), or the line goes back and the chart says why."""
+        payload = message.get("drawing") if kind == "drawing_updated" else None
+        price = payload.get("price") if isinstance(payload, dict) else None
+        session = self.session
+        try:
+            if kind != "drawing_updated":
+                raise ValueError("A trade's line can only be dragged.")
+            if isinstance(price, bool) or not isinstance(price, (int, float)):
+                raise ValueError("The line has no price.")
+            price = round(float(price), self.digits)
+            ticket, changes = line_change(did, price, session.positions, session.orders)
+            session.modify(ticket, **changes)
+        except ValueError as exc:  # OrderRefused is one
+            line = self._lines.get(did)
+            if line is not None:
+                feed.chart.update_drawing(did, **line)  # back where it was, on every page
+            feed.view.send({"type": "edit_refused", "id": did, "message": str(exc)})
+            return
+        self._trades_changed()
+        self._state()
+
+    def _send_trading(self) -> None:
+        """What the ticket needs of the symbol and the backtest (kept for every
+        page that connects)."""
+        settings = self.session.settings
+        info = settings["symbol_info"]
+        size = settings.get("default_size") or ["lots", info.get("volume_min") or 0.01]
+        self.owner._server.send(
+            page_channel(self.bid),
+            {
+                "type": "trading",
+                "symbol": self.symbol,
+                "digits": self.digits,
+                "point": 10.0**-self.digits,
+                "contract": float(info.get("contract_size") or 1.0),
+                "volume_min": float(info.get("volume_min") or 0.0),
+                "volume_step": float(info.get("volume_step") or 0.0),
+                "volume_max": float(info.get("volume_max") or 0.0),
+                "currency": settings.get("currency"),
+                "leverage": float(settings.get("leverage") or 1.0),
+                "default_size": list(size),
+            },
+        )
 
     def _keep_settings(self) -> None:
         self.session._update_settings(
@@ -378,7 +551,10 @@ class Replay:
         first = int(self.candles.t[i])
         return clock if first == minute else min(first - 1, self.session.end_ms)
 
-    def _step(self) -> None:
+    def _step(self, step: str | None = None) -> None:
+        """▶|: one tick, or to the end of the candle the replay is in, of *step*
+        (the bar's, unless a trade asks for one tick)."""
+        step = self.step if step is None else step
         self._stop_playing()
         session = self.session
         clock, end = session.clock, session.end_ms
@@ -388,16 +564,16 @@ class Replay:
         i = self.candles.at_or_after((clock + 1) // MIN * MIN)
         if i >= len(self.candles):
             target = end
-        elif self.step == STEP_TICK:
+        elif step == STEP_TICK:
             day = max(clock + 1, int(self.candles.t[i])) // DAY * DAY
             if not session._ticks_ready(day):
-                self._pending = ("step",)
+                self._pending = ("step", step)
                 self._wait(day)
                 return
             after = session._next_tick(clock)
             target = end if after is None else after
         else:
-            size = self.step if self.step in TIMEFRAME_MS else self._steps()[-1]
+            size = step if step in TIMEFRAME_MS else self._steps()[-1]
             if size == STEP_TICK:
                 size = "1m"
             anchor = max(clock + 1, int(self.candles.t[i]))
@@ -431,6 +607,7 @@ class Replay:
             session.go_back(back)
             self._pending, self.waiting = None, None
             self._rebuild_all()
+            self._trades_changed()
             self.status = f"Went back: {_removed(positions, actions)}."
             self.owner._after_pause(self)
             self._day = None
@@ -463,6 +640,7 @@ class Replay:
         forming = self._forming(clock)
         for feed in list(self.feeds.values()):
             self._update(feed, clock, forming, whole=kind == "goto")
+        self._trades_changed()
         if halted:
             what = self._what(closed, events)
             prefix = f"Stopped at {_hms(clock)}: " if kind == "goto" else "Paused: "
@@ -568,7 +746,7 @@ class Replay:
         pending, self._pending = self._pending, None
         if pending is not None:
             if pending[0] == "step":
-                self._step()
+                self._step(*pending[1:])
             else:
                 _, target, halt, kind = pending
                 self._move(target, halt=halt, kind=kind)
@@ -598,6 +776,8 @@ class Replay:
         chart = feed.chart
         chart._server = view
         chart._shown = True
+        if self._lines:  # a chart added later: the trades' lines as the others have them
+            self._put_lines(feed, {}, self._lines)
         chart._send_init()
 
     def _add_chart(self, timeframe: Any) -> None:
@@ -701,7 +881,12 @@ class Replay:
             return
         if kind in _DRAWING_MESSAGES:
             if editor:
-                self._drawing(feed, kind, message)
+                payload = message.get("drawing") if kind == "drawing_updated" else None
+                did = payload.get("id") if isinstance(payload, dict) else message.get("id")
+                if is_trade_line(did) and did in self._lines:
+                    self._line_moved(feed, kind, did, message)
+                else:
+                    self._drawing(feed, kind, message)
             return
         chart._handle_browser_message(message)
 
@@ -801,8 +986,26 @@ class Replay:
                 "status": self.status,
                 "waiting": self.waiting is not None,
                 "charts": {vid: feed.counts() for vid, feed in self.feeds.items()},
+                **self._account(),
             },
         )
+
+    def _account(self) -> dict[str, Any]:
+        """The toolbox's Trade tab: the account, the positions and the orders at the
+        last tick, and that tick's bid and ask (the ticket's market price)."""
+        session = self.session
+        quote = session.quote
+        return {
+            "account": {
+                "balance": session.balance,
+                "equity": session.equity,
+                "margin": session.margin,
+                "free_margin": session.free_margin,
+            },
+            "quote": None if quote is None else {"bid": quote[0], "ask": quote[1]},
+            "positions": [position_row(p) for p in session.positions],
+            "orders": [order_row(o, quote) for o in session.orders],
+        }
 
     def _end_text(self) -> str:
         return (
@@ -824,12 +1027,13 @@ class Replay:
         for trade in closed:
             parts.append(
                 f"#{trade.trade_id} closed {trade.size:.{self._lot_digits}f} at "
-                f"{self._price(trade.exit_price)} ({trade.close_reason}), {trade.net_pnl:+,.2f}"
+                f"{self._price(trade.exit_price)} "
+                f"({reason_text(trade.close_reason, trade.rr_levels_hit)}), {trade.net_pnl:+,.2f}"
             )
         return "; ".join(parts)
 
     def _kinds(self) -> dict[int, str]:
-        """Each ticket's order as words: «buy», «buy limit», «sell stop»."""
+        """Each ticket's order as words: «buy market», «buy limit», «sell stop»."""
         session = self.session
         with session._lock:
             places = [a for a in session._effective if a.get("action") == "place"]
@@ -837,7 +1041,7 @@ class Replay:
         for action in places:
             order = action.get("order") or {}
             side, kind = order.get("side", ""), order.get("kind", "")
-            out[int(action["ticket"])] = side if kind == "market" else f"{side} {kind}"
+            out[int(action["ticket"])] = f"{side} {kind}"
         return out
 
     def _price(self, value: float) -> str:
@@ -847,6 +1051,15 @@ class Replay:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _answer(out: dict, request: Any) -> dict:
+    """*out*, naming the request it answers when that request had an ``id`` (the
+    ticket and the toolbox wait for their own answer)."""
+    asked = request.get("id") if isinstance(request, dict) else None
+    if isinstance(asked, (int, str)) and not isinstance(asked, bool):
+        out["id"] = asked
+    return out
 
 
 def _view_number(vid: str) -> int:
