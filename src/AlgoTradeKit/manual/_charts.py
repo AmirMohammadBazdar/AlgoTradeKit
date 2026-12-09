@@ -191,6 +191,12 @@ class ChartFeed:
         # Never served on a port of its own: the manual backtest's server serves it
         _visual_server._reserved_ports.discard(self.chart._server.port)
         self.view: Any = None  # its ChartView, set by the replay
+        # The strategy (Part 8): this chart's «Strategy» switch, what it shows of the
+        # walk (its drawings by id, its markers) and how much of the walk that was
+        self.strategy_on = False
+        self.strategy_shown: dict[str, dict] = {}
+        self.markers_shown: list[dict] = []
+        self.strategy_count: tuple | None = None
         self._origin = 0
         self._closed_n = 0  # the 1m candles folded so far
         self._tail: dict | None = None  # the last bar as the closed 1m candles make it
@@ -465,4 +471,5 @@ class ChartFeed:
             "timeframe": self.timeframe,
             "indicators": self.specs(),
             "drawings": self.drawings(),
+            "strategy": self.strategy_on,
         }
