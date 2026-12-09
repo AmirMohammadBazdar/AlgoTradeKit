@@ -37,6 +37,22 @@ every browser on it:
 * the charts, their arrangement, indicators and drawings are kept in the backtest's
   ``charts.json``, the speed and the step in its ``session.json``.
 
+Under the charts you trade, as on MetaTrader:
+
+* the order ticket: Buy or Sell; Market, Limit or Stop; a stop and up to three targets,
+  each typed as a price, in points or (a target) in R, with the share each closes;
+  «after TP1: stop to entry», «after TP2: stop to TP1»; an expiry; the size in lots, %
+  of the balance at risk, money at risk or position value, with ½ and ×2.  Before you
+  place it, it shows the lots, the money at risk, the margin and each target's R — the
+  engine's own numbers;
+* «Place by lines»: a click on a chart puts the entry there, the stop one ATR(14) of
+  that chart away and the target at 2R; drag them (the kind follows the side of the
+  price: under a buy's ask a limit, over it a stop), Enter places, Esc takes them away;
+* the toolbox — Trade, History, Journal — with each position and order, ✕, ½,
+  «Close part…» and «Modify…»; every position's and order's lines on every chart, with
+  their prices on the axis, which you drag to change them.  A market order or a close
+  given while the replay is paused fills at once: the replay plays to the next tick.
+
 The backtests are kept in ``manual_backtests/`` beside this script (or ``--folder``),
 with the candles they share in ``manual_backtests/_data``.  The panel is served on
 127.0.0.1 only: from another machine, use an SSH tunnel.  It needs the network to
