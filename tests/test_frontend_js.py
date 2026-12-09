@@ -5079,3 +5079,192 @@ out.disarmed = ev('ticketArm') === null;
     assert result["ghost"] == [["entry", 3910], ["sl", 3912.0], ["tp1", 3906.0]]
     assert result["toPage"] == [{"view": "v2", "t": "lines-placed", "price": 3910}]
     assert result["disarmed"] is True
+
+
+# ---------------------------------------------------------------------------
+# v1.4.0 Part 8 — the strategy on a manual backtest's charts
+# ---------------------------------------------------------------------------
+
+
+def test_a_charts_strategy_button_is_there_only_while_its_backtest_shows_the_strategy():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init();
+const btn = document.getElementById('strat-btn');
+const tell = m => ev('handleMsg')(m);
+tell({type: 'strategy_switch', available: false, on: false});
+out.off = [btn.style.display, btn._cls.has('on')];
+tell({type: 'strategy_switch', available: true, on: false});
+out.there = [btn.style.display, btn._cls.has('on')];
+ctx.__sent.length = 0;
+ev('toggleStrategy')();
+out.asked = ctx.__sent.slice();
+tell({type: 'strategy_switch', available: true, on: true});
+out.lit = btn._cls.has('on');
+ctx.__sent.length = 0;
+ev('toggleStrategy')();
+out.askedOff = ctx.__sent.slice();
+tell({type: 'access', edit: false});
+ctx.__sent.length = 0;
+ev('toggleStrategy')();
+out.looker = ctx.__sent.slice();
+tell({type: 'strategy_switch', available: false, on: true});
+out.gone = [btn.style.display, btn._cls.has('on')];
+""",
+        extra_globals=_REPLAY_CHART,
+    )
+    assert result["topLevelError"] is None
+    assert result["off"] == ["none", False]
+    assert result["there"] == ["", False]
+    assert result["asked"] == [{"type": "strategy", "on": True}]
+    assert result["lit"] is True
+    assert result["askedOff"] == [{"type": "strategy", "on": False}]
+    assert result["looker"] == []  # a page without the key only looks
+    assert result["gone"] == ["none", False]
+
+
+# Every candle series the page makes records what it is marked with (an init makes a
+# new one)
+_MARKED = """
+ctx.__marked = [];
+{
+  const made = ctx.LightweightCharts.createChart;
+  ctx.LightweightCharts = autoStub('LightweightCharts', {createChart: (...a) => {
+    const chart = made(...a);
+    chart.addCandlestickSeries = () =>
+      autoStub('candles', {setMarkers: list => ctx.__marked.push(list)});
+    return chart;
+  }});
+}
+"""
+
+
+def test_a_strategys_signals_are_marked_on_their_candles_and_say_their_prices():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init();
+Object.defineProperty(out, 'marked', {get: () => ctx.__marked[ctx.__marked.length - 1],
+                                      set: v => { if (v === null) ctx.__marked.length = 0; },
+                                      enumerable: true});
+ev('handleMsg')({type: 'markers', markers: [
+  {time: T + 180, kind: 'exit', reason: 'line taken out', price: 3903.5},
+  {time: T + 60, kind: 'signal', side: 'buy', entry: 3901.25, stop: 3899.5, target: 3904.75},
+  {time: T + 120, kind: 'signal', side: 'sell', entry: 3902, stop: 3903, target: null}]});
+out.first = out.marked;
+const cross = time => mainChartStub()._cbs.cross.forEach(
+  cb => cb({time, point: {x: 30, y: 40}, seriesData: new Map()}));
+cross(T + 60);
+const tip = document.getElementById('mk-tip');
+out.buy = [tip.textContent, tip.style.display];
+cross(T + 120);
+out.sell = tip.textContent;
+cross(T + 180);
+out.exit = tip.textContent;
+cross(T + 240);
+out.none = tip.style.display;
+out.marked = null;
+init();                                  // a Go to sends the chart whole: they stay
+out.again = (out.marked || []).length;
+ev('handleMsg')({type: 'markers', markers: []});
+out.cleared = out.marked;
+""",
+        extra_globals=_REPLAY_CHART + _MARKED,
+    )
+    assert result["topLevelError"] is None
+    T = 1793714340
+    assert result["first"] == [
+        {"time": T + 60, "position": "belowBar", "shape": "arrowUp", "color": "#26a69a",
+         "text": ""},
+        {"time": T + 120, "position": "aboveBar", "shape": "arrowDown", "color": "#ef5350",
+         "text": ""},
+        {"time": T + 180, "position": "aboveBar", "shape": "circle", "color": "#e3b341",
+         "text": "", "size": 0.6},
+    ]  # fmt: skip
+    assert result["buy"] == ["Buy · entry 3901.25 · S/L 3899.50 · TP 3904.75", ""]
+    assert result["sell"] == "Sell · entry 3902.00 · S/L 3903.00 · TP —"
+    assert result["exit"] == "Exit · line taken out · 3903.50"
+    assert result["none"] == "none"
+    assert result["again"] == 3
+    assert result["cleared"] == []
+
+
+def test_on_a_manual_backtests_chart_clear_leaves_what_may_not_be_deleted():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init({drawings: [
+  {type: 'trendline', id: 'tline_1', time1: T, price1: 1, time2: T + 60, price2: 2,
+   source: 'user'},
+  {type: 'trendline', id: 's:buy1', time1: T, price1: 3, time2: null, price2: 3,
+   source: 'server', editable: false, deletable: false}]});
+ctx.__sent.length = 0;
+ev('clearDrawings')();
+out.sent = ctx.__sent.slice();
+out.left = Object.keys(ev('drawings'));
+ev('handleMsg')({type: 'clear_drawings'});       // the server clears the chart: all go
+out.cleared = Object.keys(ev('drawings'));
+init({serverReplay: false, drawings: [                 // a live chart: as before 1.4.0
+  {type: 'box', id: 'zone', time1: T, price1: 1, time2: T + 60, price2: 2,
+   source: 'server', editable: false, deletable: false}]});
+ev('clearDrawings')();
+out.live = Object.keys(ev('drawings'));
+""",
+        extra_globals=_REPLAY_CHART,
+    )
+    assert result["topLevelError"] is None
+    assert result["sent"] == [{"type": "drawing_deleted", "id": "tline_1"}]
+    assert result["left"] == ["s:buy1"]
+    assert result["cleared"] == []
+    assert result["live"] == []
+
+
+def test_the_replay_bar_says_where_the_strategy_is():
+    result = _manual("""
+tell(Object.assign({}, STATE, {strategy: {state: 'walking', text: 'walking 2026-11-03 (40 %)'}}));
+const el = document.getElementById('mb-strategy');
+out.walking = [el.textContent, el._cls.has('failed')];
+tell(Object.assign({}, STATE, {strategy: {state: 'failed',
+  text: 'stopped at 2026-11-04 10:15: ZeroDivisionError: division by zero'}}));
+out.failed = [el.textContent, el._cls.has('failed')];
+tell(Object.assign({}, STATE, {strategy: {state: 'done', text: ''}}));
+out.done = el.textContent;
+tell(Object.assign({}, STATE, {strategy: null}));
+out.none = el.textContent;
+""")
+    assert result["topLevelError"] is None
+    assert result["walking"] == ["Strategy: walking 2026-11-03 (40 %)", False]
+    assert result["failed"] == [
+        "Strategy: stopped at 2026-11-04 10:15: ZeroDivisionError: division by zero",
+        True,
+    ]
+    assert result["done"] == "" and result["none"] == ""
+
+
+def test_the_panel_turns_the_strategy_on_or_off_for_a_backtest():
+    with_strategy = json.loads(json.dumps(_LIST))
+    with_strategy["backtests"][0]["strategy"] = True
+    with_strategy["backtests"][1]["strategy"] = False
+    result = _panel(f"""
+msg({json.dumps(_HELLO)});
+msg({json.dumps(_LIST)});
+out.plain = document.getElementById('rows').innerHTML;
+msg({json.dumps(with_strategy)});
+out.rows = document.getElementById('rows').innerHTML;
+const click = (act, name) => fire('click', {{dataset: {{act, name}}}});
+ctx.__sent.length = 0;
+click('strategy', 'XAUUSD 2026-11-03 to 2026-11-05');
+click('strategy', 'BTCUSDT 2026-12-06 10-13 UTC');
+out.sent = ctx.__sent.slice();
+""")
+    assert result["topLevelError"] is None
+    assert 'data-act="strategy"' not in result["plain"]  # a program without a strategy
+    on_row, off_row = result["rows"].split("</tr>")[:2]
+    assert '<button class="btn primary" data-act="strategy"' in on_row
+    assert ">Strategy: on</button>" in on_row
+    assert ">Strategy: off</button>" in off_row
+    assert result["sent"] == [
+        {"type": "strategy", "name": "XAUUSD 2026-11-03 to 2026-11-05", "on": False},
+        {"type": "strategy", "name": "BTCUSDT 2026-12-06 10-13 UTC", "on": True},
+    ]
