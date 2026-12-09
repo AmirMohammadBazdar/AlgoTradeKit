@@ -133,6 +133,75 @@ body.looker #add-chart,body.looker .cell-x{opacity:.45}
         color:var(--text2);font-size:10px;line-height:16px;cursor:pointer}
 .cell-x:hover{color:var(--text);border-color:var(--accent)}
 body.manual .cell-x{display:block}
+/* v1.4.0 Part 7: a manual backtest's toolbox and order ticket, under the charts */
+#tsplit{display:none;height:5px;flex-shrink:0;cursor:row-resize;background:var(--bg2);
+        border-top:1px solid var(--border)}
+#tdock{display:none;height:300px;flex-shrink:0;overflow:hidden;background:var(--bg)}
+body.manual #tsplit{display:block}
+body.manual #tdock{display:flex}
+#tdock.folded{height:30px !important}
+#tbox{flex:1;min-width:0;display:flex;flex-direction:column}
+#tb-tabs{height:30px;flex-shrink:0;display:flex;align-items:center;gap:4px;padding:0 8px;
+         border-bottom:1px solid var(--border)}
+#tb-fold{margin-left:auto}
+#tb-body{flex:1;overflow:auto;font-size:11px;font-family:'Courier New',monospace}
+.tb-table{border-collapse:collapse;width:100%}
+.tb-table th{position:sticky;top:0;background:var(--bg2);color:var(--text2);font-weight:normal;
+             text-align:right;padding:3px 6px;white-space:nowrap}
+.tb-table td{padding:3px 6px;text-align:right;white-space:nowrap;color:var(--text)}
+.tb-table th:first-child,.tb-table td:first-child{text-align:left}
+.tb-row:hover td{background:var(--bg2)}
+.tb-slice td{color:var(--text2)}
+.tb-hit{text-decoration:line-through;color:var(--text3) !important}
+.tb-pos{color:#26a69a !important}
+.tb-neg{color:#ef5350 !important}
+.tb-act{display:flex;gap:3px;justify-content:flex-end}
+.tb-act button,.tk-btn{height:20px;padding:0 6px;border-radius:4px;border:1px solid var(--border);
+                       background:transparent;color:var(--text2);font-size:10px;cursor:pointer;
+                       font-family:'Courier New',monospace}
+.tb-act button:hover,.tk-btn:hover{background:var(--bg3);color:var(--text)}
+.tb-foot{padding:4px 8px;color:var(--text2);border-top:1px solid var(--border)}
+.tb-line{padding:2px 8px;white-space:nowrap}
+.tb-line b{font-weight:normal;color:var(--text2);margin-right:10px}
+#ticket{width:310px;flex-shrink:0;overflow:auto;padding:6px 8px;border-left:1px solid var(--border);
+        font-size:11px;font-family:'Courier New',monospace;color:var(--text2)}
+.tk-row{display:flex;align-items:center;gap:4px;margin:2px 0}
+.tk-row label{min-width:46px}
+.tk-row input[type=number],.tk-row input[type=datetime-local],.tk-row select{
+  height:22px;background:var(--bg);color:var(--text);border:1px solid var(--border);
+  border-radius:4px;font-size:11px;font-family:'Courier New',monospace;color-scheme:dark}
+body.light .tk-row input,body.light .tk-row select{color-scheme:light}
+.tk-row input[type=number]{width:92px;padding:0 4px}
+.tk-share{width:46px !important}
+.tk-seg{display:flex;flex:1}
+.tk-seg button{flex:1;height:24px;border:1px solid var(--border);background:transparent;
+               color:var(--text2);cursor:pointer;font-size:11px;font-family:'Courier New',monospace}
+.tk-seg button + button{border-left:0}
+.tk-seg button.on{background:var(--accent)22;color:var(--accent);border-color:var(--accent)55}
+#tk-buy.on{background:#26a69a22;color:#26a69a;border-color:#26a69a77}
+#tk-sell.on{background:#ef535022;color:#ef5350;border-color:#ef535077}
+#tk-preview{min-height:28px;margin:4px 0;color:var(--text)}
+#tk-preview.bad,#tk-msg.bad{color:#ef5350}
+#tk-place{width:100%;height:28px;border-radius:5px;border:1px solid #26a69a77;
+          background:#26a69a22;color:#26a69a;cursor:pointer;font-size:12px;
+          font-family:'Courier New',monospace}
+#tk-place.sell{border-color:#ef535077;background:#ef535022;color:#ef5350}
+#tk-msg{min-height:16px;margin-top:3px}
+body.looker #ticket button,body.looker #ticket input,body.looker #ticket select,
+body.looker .tb-act button{opacity:.45}
+#dlg-veil{display:none;position:fixed;inset:0;z-index:60;background:var(--veil);
+          align-items:center;justify-content:center}
+#dlg-veil.open{display:flex}
+#dlg{min-width:300px;background:var(--bg2);border:1px solid var(--border);border-radius:6px;
+     padding:12px;font-size:11px;font-family:'Courier New',monospace;color:var(--text2)}
+#dlg h3{font-size:12px;font-weight:normal;color:var(--text);margin-bottom:8px}
+#dlg .tk-row label{min-width:60px}
+#dlg-err{color:#ef5350;min-height:16px;margin-top:4px}
+.dlg-btns{display:flex;justify-content:flex-end;gap:6px;margin-top:8px}
+@media (orientation: portrait){
+  #tdock{flex-direction:column;height:auto !important;max-height:70vh;overflow:auto}
+  #ticket{width:auto;border-left:0;border-top:1px solid var(--border)}
+}
 </style>
 </head>
 <body>
@@ -199,6 +268,94 @@ body.manual .cell-x{display:block}
 </div>
 
 <div id="page"><div id="empty">loading…</div></div>
+<!-- v1.4.0 Part 7: the toolbox (Trade, History, Journal) and the order ticket -->
+<div id="tsplit" onmousedown="dockDragStart(event)" title="Drag to size"></div>
+<div id="tdock">
+  <div id="tbox">
+    <div id="tb-tabs">
+      <button class="sync-btn on" id="tb-tab-trade" onclick="tbTab('trade')">Trade</button>
+      <button class="sync-btn" id="tb-tab-history" onclick="tbTab('history')">History</button>
+      <button class="sync-btn" id="tb-tab-journal" onclick="tbTab('journal')">Journal</button>
+      <button class="sync-btn" id="tb-fold" onclick="dockFold()" title="Fold or unfold">▾</button>
+    </div>
+    <div id="tb-body"></div>
+  </div>
+  <div id="ticket">
+    <div class="tk-row tk-seg">
+      <button id="tk-buy" class="on" onclick="tkSide('buy')">Buy <span id="tk-ask"></span></button>
+      <button id="tk-sell" onclick="tkSide('sell')">Sell <span id="tk-bid"></span></button>
+    </div>
+    <div class="tk-row tk-seg">
+      <button id="tk-market" class="on" onclick="tkKind('market')">Market</button>
+      <button id="tk-limit" onclick="tkKind('limit')">Limit</button>
+      <button id="tk-stop" onclick="tkKind('stop')">Stop</button>
+    </div>
+    <div class="tk-row" id="tk-price-row" style="display:none">
+      <label for="tk-price">Price</label>
+      <input type="number" step="any" id="tk-price" oninput="tkChanged()">
+    </div>
+    <div class="tk-row">
+      <label for="tk-sl">S/L</label>
+      <input type="number" step="any" id="tk-sl" oninput="tkChanged()">
+      <select id="tk-sl-u" onchange="tkChanged()">
+        <option value="price">price</option><option value="points">points</option>
+      </select>
+    </div>
+    <div class="tk-row">
+      <label for="tk-tp1">TP1</label>
+      <input type="number" step="any" id="tk-tp1" oninput="tkChanged()">
+      <select id="tk-tp1-u" onchange="tkChanged()">
+        <option value="price">price</option><option value="points">points</option>
+        <option value="R">R</option>
+      </select>
+      <input type="number" class="tk-share" id="tk-tp1-s" value="50" min="1" max="99"
+             oninput="tkChanged()" title="The share TP1 closes, when TP2 is set">%
+    </div>
+    <div class="tk-row">
+      <label for="tk-tp2">TP2</label>
+      <input type="number" step="any" id="tk-tp2" oninput="tkChanged()">
+      <select id="tk-tp2-u" onchange="tkChanged()">
+        <option value="price">price</option><option value="points">points</option>
+        <option value="R">R</option>
+      </select>
+      <input type="number" class="tk-share" id="tk-tp2-s" value="50" min="1" max="99"
+             oninput="tkChanged()" title="The share TP2 closes, when TP3 is set">%
+    </div>
+    <div class="tk-row">
+      <label for="tk-tp3">TP3</label>
+      <input type="number" step="any" id="tk-tp3" oninput="tkChanged()">
+      <select id="tk-tp3-u" onchange="tkChanged()">
+        <option value="price">price</option><option value="points">points</option>
+        <option value="R">R</option>
+      </select>
+    </div>
+    <div class="tk-row"><label><input type="checkbox" id="tk-r1" onchange="tkChanged()">
+      after TP1: stop to entry</label></div>
+    <div class="tk-row"><label><input type="checkbox" id="tk-r2" onchange="tkChanged()">
+      after TP2: stop to TP1</label></div>
+    <div class="tk-row" id="tk-exp-row" style="display:none">
+      <label for="tk-exp">Expiry</label>
+      <input type="datetime-local" step="60" id="tk-exp" onchange="tkChanged()">
+    </div>
+    <div class="tk-row">
+      <select id="tk-size-m" onchange="tkChanged()">
+        <option value="lots">lots</option><option value="risk_percent">% risk</option>
+        <option value="risk_money">money risk</option><option value="value">value</option>
+      </select>
+      <input type="number" step="any" id="tk-size" oninput="tkChanged()">
+      <button class="tk-btn" id="tk-half" onclick="tkSize(0.5)" title="Half">½</button>
+      <button class="tk-btn" id="tk-dbl" onclick="tkSize(2)" title="Double">×2</button>
+    </div>
+    <div id="tk-preview"></div>
+    <div class="tk-row">
+      <button class="tk-btn" id="tk-lines" onclick="tkLinesArm()">Place by lines</button>
+      <button class="tk-btn" id="tk-unlines" onclick="tkLinesClear()" style="display:none">✕ lines</button>
+    </div>
+    <button id="tk-place" onclick="tkPlace()">Buy</button>
+    <div id="tk-msg"></div>
+  </div>
+</div>
+<div id="dlg-veil"><div id="dlg"></div></div>
 <div id="drop"></div>
 
 <script>
@@ -889,6 +1046,15 @@ window.addEventListener('message', ev => {
       // v1.3.0: a Ctrl+V in a chart the pointer has left belongs to the chart in use
       pasteInto(msg.text);
       break;
+    case 'lines-placed':                                // v1.4.0 Part 7: «Place by lines»
+      if(manual) tkLinesPlaced(id, Number(msg.price));
+      break;
+    case 'lines-moved':
+      if(manual) tkLinesMoved(id, msg.which, Number(msg.price));
+      break;
+    case 'ticket-key':
+      if(manual) tkKey(msg.key);
+      break;
     case 'replay-key':
       // v1.4.0: Space or Shift+→ pressed in a chart of a manual backtest's page
       if(!manual) break;
@@ -947,6 +1113,7 @@ function manualStart(){
   if(manual) return;
   manual = true;
   document.body.classList.add('manual');
+  dockApply();                                        // v1.4.0 Part 7: the toolbox's height
   if(replay.active || replay.picking) replayExit();
   renderAddMenu();
   manualConnect();
@@ -974,6 +1141,7 @@ function manualSend(m){
 }
 
 function manualMessage(msg){
+  if(tradeMessage(msg)) return;                       // v1.4.0 Part 7: trading
   switch(msg.type){
     case 'access':
       mcanEdit = msg.edit !== false;
@@ -985,6 +1153,7 @@ function manualMessage(msg){
       requestAnimationFrame(() => manualSend({type: 'ack'}));
       mstate = msg;
       manualRender();
+      tradeOnState();
       break;
     case 'layout_changed':
       loadLayout();
@@ -993,7 +1162,7 @@ function manualMessage(msg){
       manualBack(msg);
       break;
     case 'refused':
-      manualSay(msg.text || 'Refused');
+      if(!manswer(msg)) manualSay(msg.text || 'Refused');   // an answer goes to its asker
       break;
   }
 }
@@ -1207,6 +1376,686 @@ document.addEventListener('mousedown', e => {
   const wrap = document.getElementById('add-wrap');
   const menu = document.getElementById('add-menu');
   if(menu && wrap && wrap.contains && !wrap.contains(e.target)) menu.classList.remove('open');
+});
+
+// ═══════════════════════════════════════════════════════════════
+//  TRADING ON A MANUAL BACKTEST'S PAGE (v1.4.0 Part 7)
+//  The toolbox — Trade, History, Journal — and the order ticket, under the
+//  charts. Every number is the server's: a request carries an id and its
+//  answer the same one; the ticket asks what an order would be (`preview`)
+//  and each chart's ATR (`atr`), and only turns its points and R into
+//  prices. «Place by lines» arms the charts: a click on one puts the entry
+//  there, the stop one ATR(14) of that chart away and the target at 2R
+//  (Q7.3 a); dragging the entry line across the price makes a limit a stop
+//  and back (Q7.4 b). A row's ✕, ½ and «Close part…» close at the next tick:
+//  while paused the replay plays to it (Q7.5 b, the server's).
+// ═══════════════════════════════════════════════════════════════
+let mtrade = null;             // the symbol and the backtest ('trading')
+let mhistory = [], mjournal = [];
+let tbTabNow = 'trade';
+let tbBuilt = null;            // the tab the toolbox's body holds now
+let tbRows = {};               // 'p1' / 'o2' → its row of the Trade tab
+let mreq = 0;
+const mwaits = {};             // a request's id → what its answer does
+const DOCK_KEY = 'atk.manual.dock.v1';
+const tk = {side: 'buy', kind: 'market', armed: false, atrs: null, lines: null,
+            preview: null, timer: null, sent: 0, at: 0, ready: false};
+
+function mrequest(msg, then){
+  const id = ++mreq;
+  if(then) mwaits[id] = then;
+  manualSend(Object.assign({id}, msg));
+  return id;
+}
+function manswer(msg){
+  const then = msg.id != null ? mwaits[msg.id] : null;
+  if(!then) return false;
+  delete mwaits[msg.id];
+  then(msg);
+  return true;
+}
+
+// ── Numbers as the page shows them ────────────────────────────
+function tDigits(){ return mtrade && Number.isFinite(mtrade.digits) ? mtrade.digits : 2; }
+function fmtP(v){ return v == null || !Number.isFinite(v) ? '' : Number(v).toFixed(tDigits()); }
+function fmtM(v){
+  if(v == null || !Number.isFinite(v)) return '';
+  const cur = mtrade && mtrade.currency;
+  const s = Math.abs(v).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2});
+  const sign = v < 0 ? '-' : '';
+  return !cur || cur === 'USD' ? `${sign}$${s}` : `${sign}${s} ${cur}`;
+}
+function fmtL(v){ return v == null || !Number.isFinite(v) ? '' : String(+Number(v).toFixed(8)); }
+function fmtR(v){ return v == null || !Number.isFinite(v) ? '' : (v >= 0 ? '+' : '') + v.toFixed(2) + 'R'; }
+function fmtT(stamp){
+  if(stamp == null) return '';
+  const w = manualWall(stamp);
+  return `${pad2(w.mo)}-${pad2(w.d)} ${pad2(w.h)}:${pad2(w.mi)}:${pad2(w.s)}`;
+}
+function kindText(side, kind){
+  return kind && kind !== 'market' && kind !== 'signal' ? `${side} ${kind}` : side;
+}
+function roundP(v){ const f = 10 ** tDigits(); return Math.round(v * f) / f; }
+function lotStep(){ return (mtrade && mtrade.volume_step) || 0.01; }
+function floorLots(v){
+  const step = lotStep();
+  const dec = Math.max(0, Math.min(8, Math.round(-Math.log10(step)) + 2));
+  return +(Math.floor(v / step + 1e-9) * step).toFixed(dec);
+}
+function mkEl(tag, cls, text){
+  const e = document.createElement(tag);
+  if(cls) e.className = cls;
+  if(text != null) e.textContent = text;
+  return e;
+}
+
+// ── The toolbox ───────────────────────────────────────────────
+function tbTab(tab){
+  tbTabNow = tab;
+  ['trade', 'history', 'journal'].forEach(t => {
+    const b = document.getElementById('tb-tab-' + t);
+    if(b) b.classList.toggle('on', t === tab);
+  });
+  tbBuilt = null;
+  tbRender();
+}
+function tbRender(){
+  if(tbTabNow === 'trade') renderTrade();
+  else if(tbBuilt !== tbTabNow) (tbTabNow === 'history' ? renderHistory : renderJournal)();
+}
+const TRADE_COLS = ['Ticket', 'Time', 'Type', 'Volume', 'Price', 'S/L', 'TP1', 'TP2', 'TP3',
+                    'Price now', 'Profit', 'R', 'Expiry', ''];
+function renderTrade(){
+  const body = document.getElementById('tb-body');
+  if(!body) return;
+  if(tbBuilt !== 'trade'){
+    body.innerHTML = '';
+    tbRows = {};
+    const table = mkEl('table', 'tb-table');
+    const head = mkEl('tr');
+    TRADE_COLS.forEach(c => head.appendChild(mkEl('th', null, c)));
+    table.appendChild(head);
+    const rows = mkEl('tbody');
+    rows.id = 'tb-trade';
+    table.appendChild(rows);
+    const foot = mkEl('div', 'tb-foot');
+    foot.id = 'tb-foot';
+    body.appendChild(table);
+    body.appendChild(foot);
+    tbBuilt = 'trade';
+  }
+  const rows = document.getElementById('tb-trade');
+  const st = mstate || {};
+  const items = [...(st.positions || []).map(p => ['p' + p.ticket, p, false]),
+                 ...(st.orders || []).map(o => ['o' + o.ticket, o, true])];
+  const keep = new Set(items.map(i => i[0]));
+  Object.keys(tbRows).forEach(key => {
+    if(keep.has(key)) return;
+    try{ tbRows[key].remove(); }catch{}
+    delete tbRows[key];
+  });
+  items.forEach(([key, item, order]) => {
+    let row = tbRows[key];
+    if(!row){
+      row = tradeRow(item.ticket, order);
+      tbRows[key] = row;
+      const firstOrder = order ? null : Object.keys(tbRows).filter(k => k[0] === 'o')
+                                          .map(k => tbRows[k])[0];
+      if(firstOrder) rows.insertBefore(row, firstOrder); else rows.appendChild(row);
+    }
+    fillTradeRow(row, item, order);
+  });
+  const foot = document.getElementById('tb-foot');
+  const a = st.account;
+  if(foot) foot.textContent = a ? `Balance ${fmtM(a.balance)} · Equity ${fmtM(a.equity)} · `
+                                + `Margin ${fmtM(a.margin)} · Free margin ${fmtM(a.free_margin)}`
+                                : '';
+}
+function tradeRow(ticket, order){
+  const row = mkEl('tr', 'tb-row');
+  row._cells = TRADE_COLS.slice(0, -1).map(() => row.appendChild(mkEl('td')));
+  const act = mkEl('div', 'tb-act');
+  const button = (text, title, what) => {
+    const b = mkEl('button', 'tb-' + what, text);
+    b.title = title;
+    b.onclick = e => { if(e && e.stopPropagation) e.stopPropagation(); tbAct(what, ticket, order); };
+    act.appendChild(b);
+    return b;
+  };
+  row._buttons = order
+    ? [button('Modify…', 'Change its price, stop, targets, rules, expiry', 'modify'),
+       button('✕', 'Cancel the order', 'close')]
+    : [button('Modify…', 'Change its stop, targets, rules', 'modify'),
+       button('Close part…', 'Close lots or % of it', 'part'),
+       button('½', 'Close half', 'half'),
+       button('✕', 'Close it', 'close')];
+  const cell = mkEl('td');
+  cell.appendChild(act);
+  row.appendChild(cell);
+  row.ondblclick = () => tbAct('modify', ticket, order);
+  return row;
+}
+function fillTradeRow(row, item, order){
+  const c = row._cells;
+  const hit = order ? 0 : (item.targets_hit || 0);
+  const last = (item.targets || []).length;
+  c[0].textContent = '#' + item.ticket;
+  c[1].textContent = fmtT(order ? item.time + 1 : item.time);  // placed at the replay's time
+  c[2].textContent = kindText(item.side, order ? item.kind : null);
+  c[3].textContent = !order && item.lots_opened && Math.abs(item.lots - item.lots_opened) > 1e-9
+                   ? `${fmtL(item.lots)} / ${fmtL(item.lots_opened)}` : fmtL(item.lots);
+  c[4].textContent = item.price == null ? 'market' : fmtP(item.price);
+  c[5].textContent = fmtP(item.stop_loss);
+  for(let k = 0; k < 3; k++){
+    const t = (item.targets || [])[k];
+    const cell = c[6 + k];
+    cell.textContent = t ? fmtP(t[0]) + (last > 1 && k < last - 1 ? ` · ${+(t[1] * 100).toFixed(2)} %` : '') : '';
+    cell.className = t && k < hit ? 'tb-hit' : '';
+  }
+  c[9].textContent = fmtP(item.price_now);
+  c[10].textContent = order ? '' : fmtM(item.profit);
+  c[10].className = order || !item.profit ? '' : item.profit > 0 ? 'tb-pos' : 'tb-neg';
+  c[11].textContent = order ? '' : fmtR(item.r);
+  c[12].textContent = order && item.expiry != null ? fmtT(item.expiry) : '';
+}
+function renderHistory(){
+  const body = document.getElementById('tb-body');
+  if(!body) return;
+  body.innerHTML = '';
+  const table = mkEl('table', 'tb-table');
+  const head = mkEl('tr');
+  ['Ticket', 'Open', 'Close', 'Type', 'Volume', 'Entry', 'Exit', 'Profit', 'R', 'Commission']
+    .forEach(c => head.appendChild(mkEl('th', null, c)));
+  table.appendChild(head);
+  mhistory.forEach(t => {
+    const row = mkEl('tr', 'tb-row tb-trade-row');
+    const exit = t.slices && t.slices.length ? t.slices[t.slices.length - 1].price : null;
+    [`#${t.ticket}`, fmtT(t.open), fmtT(t.close), t.side, fmtL(t.lots), fmtP(t.entry), fmtP(exit),
+     fmtM(t.profit), fmtR(t.r), fmtM(t.commission)].forEach((v, i) => {
+      const cell = row.appendChild(mkEl('td', null, v));
+      if(i === 7) cell.className = t.profit > 0 ? 'tb-pos' : t.profit < 0 ? 'tb-neg' : '';
+    });
+    table.appendChild(row);
+    if((t.slices || []).length > 1) t.slices.forEach(s => {
+      const slice = mkEl('tr', 'tb-slice');
+      ['', '', fmtT(s.time), s.reason, fmtL(s.lots), '', fmtP(s.price), fmtM(s.profit), '', '']
+        .forEach(v => slice.appendChild(mkEl('td', null, v)));
+      table.appendChild(slice);
+    });
+  });
+  body.appendChild(table);
+  if(!mhistory.length) body.appendChild(mkEl('div', 'tb-foot', 'No trade has closed yet.'));
+  tbBuilt = 'history';
+}
+function renderJournal(){
+  const body = document.getElementById('tb-body');
+  if(!body) return;
+  body.innerHTML = '';
+  mjournal.forEach(line => {
+    const row = mkEl('div', 'tb-line');
+    row.appendChild(mkEl('b', null, line.at != null ? fmtT(line.at + 1) : ''));
+    row.appendChild(document.createTextNode ? document.createTextNode(line.text)
+                                            : mkEl('span', null, line.text));
+    body.appendChild(row);
+  });
+  if(!mjournal.length) body.appendChild(mkEl('div', 'tb-foot', 'Nothing done yet.'));
+  tbBuilt = 'journal';
+}
+function positionOf(ticket){
+  return ((mstate && mstate.positions) || []).find(p => p.ticket === ticket) || null;
+}
+function orderOf(ticket){
+  return ((mstate && mstate.orders) || []).find(o => o.ticket === ticket) || null;
+}
+function tbAct(what, ticket, order){
+  if(!manualAllowed()) return;
+  const said = msg => { if(msg.type === 'refused') manualSay(msg.text || 'Refused'); };
+  if(what === 'close') mrequest({type: order ? 'cancel' : 'close', ticket}, said);
+  else if(what === 'half'){
+    const p = positionOf(ticket);
+    if(p) mrequest({type: 'close', ticket, lots: floorLots(p.lots / 2)}, said);
+  }
+  else if(what === 'part') openClosePart(ticket);
+  else if(what === 'modify') openModify(ticket, order);
+}
+
+// ── The dialogs: «Close part…» and «Modify…» ──────────────────
+function dlgOpen(title, rows, okText, onOk){
+  const box = document.getElementById('dlg');
+  box.innerHTML = '';
+  box.appendChild(mkEl('h3', null, title));
+  rows.forEach(r => box.appendChild(r));
+  const err = mkEl('div');
+  err.id = 'dlg-err';
+  box.appendChild(err);
+  const btns = mkEl('div', 'dlg-btns');
+  const cancel = mkEl('button', 'tk-btn', 'Cancel');
+  cancel.onclick = dlgClose;
+  const ok = mkEl('button', 'tk-btn', okText);
+  ok.id = 'dlg-ok';
+  ok.onclick = () => onOk(text => { document.getElementById('dlg-err').textContent = text; });
+  btns.appendChild(cancel);
+  btns.appendChild(ok);
+  box.appendChild(btns);
+  document.getElementById('dlg-veil').classList.add('open');
+}
+function dlgClose(){ document.getElementById('dlg-veil').classList.remove('open'); }
+function dlgField(label, id, value, opts = {}){
+  const row = mkEl('div', 'tk-row');
+  row.appendChild(mkEl('label', null, label));
+  const input = mkEl('input');
+  input.id = id;
+  input.type = opts.type || 'number';
+  if(input.type === 'number') input.step = 'any';
+  if(opts.type === 'checkbox') input.checked = !!value; else input.value = value == null ? '' : value;
+  if(opts.disabled) input.disabled = true;
+  row.appendChild(input);
+  if(opts.after) row.appendChild(opts.after);
+  return row;
+}
+function dlgNum(id){
+  const e = document.getElementById(id);
+  const v = String((e && e.value) || '').trim();
+  if(v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : NaN;
+}
+function openClosePart(ticket){
+  const p = positionOf(ticket);
+  if(!p) return;
+  const unit = mkEl('select');
+  unit.id = 'dlg-unit';
+  [['%', '% of it'], ['lots', 'lots']].forEach(([v, t]) => {
+    const o = mkEl('option', null, t); o.value = v; unit.appendChild(o);
+  });
+  unit.value = '%';
+  dlgOpen(`Close part of #${ticket} ${p.side} ${fmtL(p.lots)}`,
+          [dlgField('Close', 'dlg-amount', 50, {after: unit})], 'Close', fail => {
+    const v = dlgNum('dlg-amount');
+    if(v == null || !(v > 0)) return fail('Give a number above 0.');
+    const lots = document.getElementById('dlg-unit').value === 'lots' ? v : floorLots(p.lots * v / 100);
+    mrequest({type: 'close', ticket, lots}, msg => {
+      if(msg.type === 'done') dlgClose(); else fail(msg.text || 'Refused');
+    });
+  });
+}
+function openModify(ticket, order){
+  const item = order ? orderOf(ticket) : positionOf(ticket);
+  if(!item) return;
+  const hit = order ? 0 : (item.targets_hit || 0);
+  const targets = item.targets || [];
+  const rows = [];
+  if(order && item.kind !== 'market') rows.push(dlgField('Price', 'dlg-price', fmtP(item.price)));
+  rows.push(dlgField('S/L', 'dlg-sl', fmtP(item.stop_loss)));
+  for(let k = 0; k < 3; k++){
+    const t = targets[k];
+    const share = mkEl('input', 'tk-share');
+    share.id = `dlg-s${k + 1}`;
+    share.type = 'number';
+    share.value = t && k < targets.length - 1 ? +(t[1] * 100).toFixed(2) : 50;
+    share.title = 'The share it closes, when a later target is set';
+    if(k < hit) share.disabled = true;
+    rows.push(dlgField(`TP${k + 1}`, `dlg-tp${k + 1}`, t ? fmtP(t[0]) : '',
+                       {disabled: k < hit, after: k < 2 ? share : null}));
+  }
+  rows.push(dlgField('after TP1: stop to entry', 'dlg-r1', (item.rules || [])[0], {type: 'checkbox'}));
+  rows.push(dlgField('after TP2: stop to TP1', 'dlg-r2', (item.rules || [])[1], {type: 'checkbox'}));
+  if(order && item.kind !== 'market'){
+    rows.push(dlgField('Expiry', 'dlg-exp', item.expiry != null ? manualInputValue(item.expiry) : '',
+                       {type: 'datetime-local'}));
+  }
+  dlgOpen(`Modify #${ticket} ${kindText(item.side, order ? item.kind : null)} ${fmtL(item.lots)}`,
+          rows, 'Modify', fail => {
+    const changes = {};
+    if(order && item.kind !== 'market'){
+      const price = dlgNum('dlg-price');
+      if(price == null || !Number.isFinite(price)) return fail('The price: give a number.');
+      changes.price = price;
+      const exp = document.getElementById('dlg-exp').value;
+      changes.expiry = exp ? manualParse(exp) : null;
+    }
+    const sl = dlgNum('dlg-sl');
+    if(Number.isNaN(sl)) return fail('The stop loss: give a number.');
+    changes.stop_loss = sl;
+    const ahead = [];
+    for(let k = hit + 1; k <= 3; k++){
+      const p = dlgNum(`dlg-tp${k}`);
+      if(Number.isNaN(p)) return fail(`TP${k}: give a number.`);
+      if(p != null) ahead.push([p, k]);
+    }
+    changes.targets = ahead.map(([p, k], i) => {
+      if(i === ahead.length - 1) return [p, 1];
+      const s = dlgNum(`dlg-s${k}`);
+      return [p, s != null && s > 0 ? s / 100 : 0.5];
+    });
+    changes.stop_to_entry_after_tp1 = !!document.getElementById('dlg-r1').checked;
+    changes.stop_to_tp1_after_tp2 = !!document.getElementById('dlg-r2').checked;
+    mrequest({type: 'modify', ticket, changes}, msg => {
+      if(msg.type === 'done') dlgClose(); else fail(msg.text || 'Refused');
+    });
+  });
+}
+
+// ── The dock: its height, folded or not (each browser's) ──────
+function dockRead(){ try{ return JSON.parse(localStorage.getItem(DOCK_KEY) || '{}') || {}; }catch{ return {}; } }
+function dockSave(s){ try{ localStorage.setItem(DOCK_KEY, JSON.stringify(s)); }catch{} }
+function dockApply(){
+  const dock = document.getElementById('tdock');
+  if(!dock) return;
+  const s = dockRead();
+  const tall = Math.max(90, Math.min((window.innerHeight || 800) * 0.7, s.height || 300));
+  dock.classList.toggle('folded', !!s.folded);
+  dock.style.height = (s.folded ? 30 : Math.round(tall)) + 'px';
+  const fold = document.getElementById('tb-fold');
+  if(fold) fold.textContent = s.folded ? '▴' : '▾';
+}
+function dockFold(){ const s = dockRead(); s.folded = !s.folded; dockSave(s); dockApply(); }
+function dockDragStart(e){
+  const dock = document.getElementById('tdock');
+  if(!dock || !e) return;
+  const y0 = e.clientY, h0 = dock.getBoundingClientRect().height;
+  const move = ev => {
+    const s = dockRead();
+    s.height = Math.max(90, h0 + (y0 - ev.clientY));
+    s.folded = false;
+    dockSave(s); dockApply();
+  };
+  const up = () => { document.removeEventListener('mousemove', move);
+                     document.removeEventListener('mouseup', up); };
+  document.addEventListener('mousemove', move);
+  document.addEventListener('mouseup', up);
+  if(e.preventDefault) e.preventDefault();
+}
+
+// ── The ticket ────────────────────────────────────────────────
+function tkEl(id){ return document.getElementById(id); }
+function tkVal(id){ const e = tkEl(id); return e ? String(e.value == null ? '' : e.value) : ''; }
+function tkSet(id, v){ const e = tkEl(id); if(e) e.value = v; }
+function tkNum(id){
+  const v = tkVal(id).trim();
+  if(v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : NaN;
+}
+function tkQuote(){ return mstate && mstate.quote ? mstate.quote : null; }
+function tkInit(){
+  const size = (mtrade && mtrade.default_size) || ['lots', lotStep()];
+  tkSet('tk-size-m', size[0]);
+  tkSet('tk-size', String(size[1]));
+  tk.ready = true;
+  tkChanged();
+}
+function tkSide(side){ tk.side = side === 'sell' ? 'sell' : 'buy'; tkChanged(); }
+function tkKind(kind){ tk.kind = ['limit', 'stop'].includes(kind) ? kind : 'market'; tkChanged(); }
+function tkEntry(){
+  if(tk.kind === 'market'){
+    const q = tkQuote();
+    return q ? (tk.side === 'buy' ? q.ask : q.bid) : null;
+  }
+  return tkNum('tk-price');
+}
+function tkStop(entry){
+  const v = tkNum('tk-sl');
+  if(v == null || Number.isNaN(v)) return v;
+  if(tkVal('tk-sl-u') !== 'points') return v;
+  if(entry == null || !Number.isFinite(entry)) return NaN;
+  const d = v * ((mtrade && mtrade.point) || 0.01);
+  return tk.side === 'buy' ? entry - d : entry + d;
+}
+function tkTarget(k, entry, stop){
+  const v = tkNum('tk-tp' + k);
+  if(v == null || Number.isNaN(v)) return v;
+  const unit = tkVal('tk-tp' + k + '-u'), dir = tk.side === 'buy' ? 1 : -1;
+  if(unit === 'points'){
+    if(entry == null || !Number.isFinite(entry)) return NaN;
+    return entry + dir * v * ((mtrade && mtrade.point) || 0.01);
+  }
+  if(unit === 'R'){
+    if(entry == null || stop == null || !Number.isFinite(entry) || !Number.isFinite(stop)) return NaN;
+    return entry + dir * v * Math.abs(entry - stop);
+  }
+  return v;
+}
+// The ticket as the server takes an order (the journal's shape), or what does not read
+function tkOrder(){
+  const entry = tkEntry();
+  const stop = tkStop(entry);
+  const prices = [1, 2, 3].map(k => tkTarget(k, entry, stop));
+  if([stop, ...prices].some(v => Number.isNaN(v))){
+    return {entry, error: 'A field does not read: points and R count from the entry, R from the stop.'};
+  }
+  const set = prices.map((p, i) => [p, i + 1]).filter(([p]) => p != null);
+  const targets = set.map(([p, k], j) => {
+    if(j === set.length - 1) return [roundP(p), 1];
+    const s = tkNum(`tk-tp${k}-s`);
+    return [roundP(p), s != null && s > 0 && s < 100 ? s / 100 : 0.5];
+  });
+  const expiry = tk.kind === 'market' ? null : manualParse(tkVal('tk-exp'));
+  return {entry, order: {
+    side: tk.side, kind: tk.kind,
+    price: tk.kind === 'market' ? null : tkNum('tk-price'),
+    size: [tkVal('tk-size-m') || 'lots', tkNum('tk-size')],
+    stop_loss: stop == null ? null : roundP(stop), targets,
+    stop_to_entry_after_tp1: !!(tkEl('tk-r1') && tkEl('tk-r1').checked),
+    stop_to_tp1_after_tp2: !!(tkEl('tk-r2') && tkEl('tk-r2').checked),
+    expiry: expiry == null ? null : expiry,
+  }};
+}
+function tkRender(){
+  ['buy', 'sell'].forEach(s => { const b = tkEl('tk-' + s); if(b) b.classList.toggle('on', tk.side === s); });
+  ['market', 'limit', 'stop'].forEach(k => { const b = tkEl('tk-' + k); if(b) b.classList.toggle('on', tk.kind === k); });
+  const pending = tk.kind !== 'market';
+  const pr = tkEl('tk-price-row'), er = tkEl('tk-exp-row');
+  if(pr) pr.style.display = pending ? '' : 'none';
+  if(er) er.style.display = pending ? '' : 'none';
+  const q = tkQuote();
+  if(tkEl('tk-ask')) tkEl('tk-ask').textContent = q ? fmtP(q.ask) : '';
+  if(tkEl('tk-bid')) tkEl('tk-bid').textContent = q ? fmtP(q.bid) : '';
+  const place = tkEl('tk-place');
+  if(place){
+    const p = tk.preview && !tk.preview.refused ? tk.preview : null;
+    place.textContent = `${tk.side === 'buy' ? 'Buy' : 'Sell'}${pending ? ' ' + tk.kind : ''}`
+                      + (p ? ` ${fmtL(p.lots)}` : '') + (pending && tkNum('tk-price') ? ` at ${tkVal('tk-price')}` : '');
+    place.classList.toggle('sell', tk.side === 'sell');
+  }
+  const un = tkEl('tk-unlines');
+  if(un) un.style.display = tk.lines || tk.armed ? '' : 'none';
+}
+function tkChanged(){
+  tkRender();
+  tkLinesPost();
+  clearTimeout(tk.timer);
+  tk.timer = setTimeout(tkPreview, 150);
+}
+function tkPreview(){
+  if(!manual || !mtrade || !mcanEdit || !mws) return;
+  const o = tkOrder();
+  tk.at = Date.now();
+  if(o.error){ tk.preview = {refused: o.error}; tkShowPreview(); return; }
+  tk.sent = mrequest({type: 'preview', order: o.order}, msg => {
+    if(msg.id !== tk.sent) return;              // an older one, answered late
+    tk.preview = msg.type === 'preview' ? msg : {refused: msg.text || 'Refused'};
+    tkShowPreview();
+  });
+}
+function tkShowPreview(){
+  const box = tkEl('tk-preview');
+  const p = tk.preview;
+  if(box){
+    if(!p) box.textContent = '';
+    else if(p.refused) box.textContent = p.refused;
+    else{
+      const pct = p.balance > 0 ? (p.risk / p.balance * 100).toFixed(2) : '0.00';
+      const rs = (p.target_r || []).map((r, i) => r == null ? '' : `TP${i + 1} ${r.toFixed(2)}R`)
+                                   .filter(Boolean).join(' · ');
+      box.textContent = `${fmtL(p.lots)} lots · risk ${fmtM(p.risk)} (${pct} %) · margin `
+                      + `${fmtM(p.margin)}` + (rs ? ` · ${rs}` : '');
+    }
+    box.classList.toggle('bad', !!(p && p.refused));
+  }
+  tkRender();
+}
+function tkSay(text, bad){
+  const m = tkEl('tk-msg');
+  if(!m) return;
+  m.textContent = text || '';
+  m.classList.toggle('bad', !!bad);
+}
+function tkPlace(){
+  if(!manualAllowed()) return;
+  const o = tkOrder();
+  if(o.error){ tkSay(o.error, true); return; }
+  mrequest({type: 'place', order: o.order}, msg => {
+    if(msg.type === 'done'){ tkSay(`#${msg.ticket} placed`); tkLinesClear(); }
+    else tkSay(msg.text || 'Refused', true);
+  });
+}
+// ½ and ×2: lots stay on the lot step and never go under the minimum
+function tkSize(factor){
+  let v = tkNum('tk-size');
+  if(v == null || !Number.isFinite(v) || v <= 0) return;
+  if(tkVal('tk-size-m') === 'lots'){
+    const step = lotStep(), least = (mtrade && mtrade.volume_min) || step;
+    v = factor < 1 ? floorLots(v * factor) : floorLots(v * factor + step / 2);
+    if(v < least) v = least;
+  }
+  else v = +(v * factor).toFixed(6);
+  tkSet('tk-size', String(v));
+  tkChanged();
+}
+
+// ── By lines ──────────────────────────────────────────────────
+function tkLinesArm(){
+  if(!manualAllowed()) return;
+  mrequest({type: 'atr'}, msg => {
+    if(msg.type !== 'atr') return;
+    tk.atrs = msg.atr || {};
+    tk.armed = true;
+    Object.entries(frames).forEach(([id, win]) => {
+      try{ win.postMessage({t: 'lines-arm', side: tk.side, kind: tk.kind, quote: tkQuote(),
+                            atr: tk.atrs[id] == null ? null : tk.atrs[id]}, '*'); }catch{}
+    });
+    tkSay('Click a chart to put the lines there (Esc: no).');
+    tkRender();
+  });
+}
+// The kind by the entry's side of the price (Q7.4 b): under the ask a buy limit,
+// over it a buy stop; a sell's against the bid
+function kindBySide(price){
+  const q = tkQuote();
+  if(!q || !Number.isFinite(price)) return tk.kind === 'market' ? 'limit' : tk.kind;
+  return tk.side === 'buy' ? (price < q.ask ? 'limit' : 'stop') : (price > q.bid ? 'limit' : 'stop');
+}
+function tkLinesPlaced(view, price){
+  if(!tk.armed) return;
+  tk.armed = false;
+  broadcast(view, {t: 'lines-disarm'});
+  let entry = price;
+  if(tk.kind === 'market') entry = tkEntry();
+  else{ tk.kind = kindBySide(price); tkSet('tk-price', fmtP(price)); entry = roundP(price); }
+  if(entry == null || !Number.isFinite(entry)) return;
+  let dist = tk.atrs ? tk.atrs[view] : null;
+  if(dist == null || !(dist > 0)){
+    dist = Math.abs(entry) * 0.01;
+    tkSay('Not enough candles on this chart for ATR(14): the stop is 1 % away.');
+  }
+  else tkSay('');
+  const dir = tk.side === 'buy' ? 1 : -1;
+  tkSet('tk-sl-u', 'price');
+  tkSet('tk-sl', fmtP(entry - dir * dist));
+  tkSet('tk-tp1-u', 'price');
+  tkSet('tk-tp1', fmtP(entry + dir * 2 * dist));
+  ['tk-tp2', 'tk-tp3'].forEach(id => tkSet(id, ''));
+  tk.lines = {view};
+  tkChanged();
+}
+function tkLinesPost(){
+  if(!tk.lines) return;
+  const win = frames[tk.lines.view];
+  if(!win){ tk.lines = null; return; }
+  const o = tkOrder();
+  const entry = o.entry, stop = o.order ? o.order.stop_loss : null;
+  const lines = [];
+  if(entry != null && Number.isFinite(entry)){
+    lines.push({which: 'entry', price: roundP(entry), color: '#58a6ff', drag: tk.kind !== 'market',
+                label: `${tk.side === 'buy' ? 'Buy' : 'Sell'}${tk.kind !== 'market' ? ' ' + tk.kind : ''}`});
+  }
+  if(stop != null && Number.isFinite(stop)) lines.push({which: 'sl', price: stop, label: 'S/L', color: '#ef5350', drag: true});
+  [1, 2, 3].forEach(k => {
+    const p = tkTarget(k, entry, stop);
+    if(p == null || !Number.isFinite(p)) return;
+    const r = stop != null && entry != null && Math.abs(entry - stop) > 0
+            ? ` ${(Math.abs(p - entry) / Math.abs(entry - stop)).toFixed(1)}R` : '';
+    lines.push({which: 'tp' + k, price: roundP(p), label: `TP${k}${r}`, color: '#26a69a', drag: true});
+  });
+  try{ win.postMessage({t: 'lines-set', lines}, '*'); }catch{}
+}
+function tkLinesMoved(view, which, price){
+  if(!tk.lines || view !== tk.lines.view || !Number.isFinite(price)) return;
+  if(which === 'entry'){
+    if(tk.kind === 'market') return;
+    tk.kind = kindBySide(price);
+    tkSet('tk-price', fmtP(price));
+  }
+  else if(which === 'sl'){ tkSet('tk-sl-u', 'price'); tkSet('tk-sl', fmtP(price)); }
+  else if(/^tp[1-3]$/.test(which)){
+    tkSet(`tk-${which}-u`, 'price');
+    tkSet(`tk-${which}`, fmtP(price));
+  }
+  tkChanged();
+}
+function tkLinesClear(){
+  const had = tk.lines || tk.armed;
+  tk.lines = null;
+  tk.armed = false;
+  if(had) broadcast(null, {t: 'lines-clear'});
+  tkRender();
+}
+function tkKey(key){
+  if(key === 'escape'){ if(tk.armed || tk.lines) tkLinesClear(); }
+  else if(key === 'enter' && tk.lines) tkPlace();
+}
+
+// Each state of the replay: the toolbox, the ticket's prices, a market order's lines
+function tradeOnState(){
+  tbRender();
+  tkRender();
+  if(tk.lines && tk.kind === 'market') tkLinesPost();
+  if(tk.ready && tk.kind === 'market' && Date.now() - tk.at > 1000) tkPreview();
+}
+function tradeMessage(msg){
+  switch(msg.type){
+    case 'trading':
+      mtrade = msg;
+      if(!tk.ready) tkInit();
+      return true;
+    case 'history':
+      mhistory = Array.isArray(msg.trades) ? msg.trades : [];
+      if(tbTabNow === 'history'){ tbBuilt = null; tbRender(); }
+      return true;
+    case 'journal':
+      mjournal = Array.isArray(msg.lines) ? msg.lines : [];
+      if(tbTabNow === 'journal'){ tbBuilt = null; tbRender(); }
+      return true;
+    case 'done': case 'preview': case 'atr':
+      manswer(msg);
+      return true;
+  }
+  return false;
+}
+
+document.addEventListener('keydown', e => {
+  if(!manual) return;
+  const veil = document.getElementById('dlg-veil');
+  if(e.key === 'Escape' && veil && veil.classList.contains('open')){ dlgClose(); e.preventDefault(); return; }
+  const id = (e.target && e.target.id) || '', tag = (e.target && e.target.tagName) || '';
+  const field = /^(INPUT|TEXTAREA|SELECT)$/.test(tag);
+  // Enter places from a field of the ticket, or with its lines out and nothing else in use
+  // (a focused button takes Enter as its own click)
+  if(e.key === 'Enter' && ((field && id.startsWith('tk-')) || (!field && tag !== 'BUTTON' && tk.lines))){
+    tkPlace(); e.preventDefault();
+  }
+  else if(e.key === 'Escape' && (tk.armed || tk.lines)){ tkLinesClear(); e.preventDefault(); }
 });
 
 // Space plays or pauses, Shift+→ steps (the charts pass them on from their frames)
