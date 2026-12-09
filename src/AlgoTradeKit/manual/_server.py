@@ -95,11 +95,16 @@ _NEWEST = {
     "replay": ("replay",),
     "history": ("history",),
     "journal": ("journal",),
+    "markers": ("markers",),
+    "strategy_switch": ("strategy_switch",),
 }
 _MERGED = "candles"
 #: What a manual page is sent first when it connects, in this order (Part 7: the
 #: ticket's symbol, the toolbox's lists; then the replay's state).
 _PAGE_KEPT = ("trading", "history", "journal", "replay")
+#: What a chart's page is sent after its init when it connects (Part 8: the strategy's
+#: switch and markers).
+_CHART_KEPT = ("strategy_switch", "markers")
 #: The updates a page answers (``_ACK``) once it has drawn them.
 _ANSWERED = ("candles", "replay")
 _ACK = '{"type":"ack"}'
@@ -485,7 +490,7 @@ class ManualServer:
             peer = Peer(websocket, f"{bid} {view} ← {_client(websocket)}")
             with self._lock:
                 kept = dict(self._kept.get(channel, {}))
-            for name in ("init", "navigate"):
+            for name in ("init", "navigate", *_CHART_KEPT):
                 if name in kept:
                     peer.put(_json(kept[name]))
             peer.put(_json({"type": "access", "edit": editor}))
@@ -609,7 +614,7 @@ class ManualServer:
             self.keep(channel, "navigate", message)
         elif kind == "report_data":
             self.keep(channel, "report", message)
-        elif kind in _PAGE_KEPT:
+        elif kind in _PAGE_KEPT or kind in _CHART_KEPT:
             self.keep(channel, kind, message)
         late = kind if kind in _NEWEST or kind == _MERGED else None
         self._call(
