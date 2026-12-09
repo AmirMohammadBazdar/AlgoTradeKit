@@ -90,8 +90,16 @@ ID_PATTERN = re.compile(r"^[a-z0-9]{8}$")
 PANEL = ("panel",)
 #: The messages an outbox keeps only the newest of while they wait; ``candles`` are
 #: merged instead.
-_NEWEST = {"init": ("init", "candles"), "replay": ("replay",)}
+_NEWEST = {
+    "init": ("init", "candles"),
+    "replay": ("replay",),
+    "history": ("history",),
+    "journal": ("journal",),
+}
 _MERGED = "candles"
+#: What a manual page is sent first when it connects, in this order (Part 7: the
+#: ticket's symbol, the toolbox's lists; then the replay's state).
+_PAGE_KEPT = ("trading", "history", "journal", "replay")
 #: The updates a page answers (``_ACK``) once it has drawn them.
 _ANSWERED = ("candles", "replay")
 _ACK = '{"type":"ack"}'
@@ -514,10 +522,11 @@ class ManualServer:
                 self._call(peer.put, _json(message))
 
             with self._lock:
-                kept = self._kept.get(channel, {}).get("replay")
+                kept = dict(self._kept.get(channel, {}))
             peer.put(_json({"type": "access", "edit": editor}))
-            if kept is not None:
-                peer.put(_json(kept), "replay")
+            for name in _PAGE_KEPT:  # the symbol, the lists, then the replay's state
+                if name in kept:
+                    peer.put(_json(kept[name]), name)
             self._join(channel, peer)
             try:
                 while True:
@@ -590,8 +599,9 @@ class ManualServer:
 
     def send(self, channel: tuple, message: dict) -> None:
         """Send *message* to every page on *channel*; an ``init``, a
-        ``navigate_to_candle``, a ``report_data`` and the replay's state are kept
-        for the pages that connect later."""
+        ``navigate_to_candle``, a ``report_data``, the replay's state and the
+        trading page's ``trading``, ``history`` and ``journal`` are kept for the
+        pages that connect later."""
         kind = message.get("type")
         if kind == "init":
             self.keep(channel, "init", message)
@@ -599,8 +609,8 @@ class ManualServer:
             self.keep(channel, "navigate", message)
         elif kind == "report_data":
             self.keep(channel, "report", message)
-        elif kind == "replay":
-            self.keep(channel, "replay", message)
+        elif kind in _PAGE_KEPT:
+            self.keep(channel, kind, message)
         late = kind if kind in _NEWEST or kind == _MERGED else None
         self._call(
             self._fanout, channel, _json(message), late, message if late == _MERGED else None
