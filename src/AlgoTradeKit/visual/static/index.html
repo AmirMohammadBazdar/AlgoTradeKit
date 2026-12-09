@@ -48,6 +48,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
           border-radius:4px;font-size:10px;font-family:'Courier New',monospace;cursor:pointer}
 /* While a start bar is being picked the chart takes a crosshair and says so */
 body.rp-picking #panes{cursor:crosshair}
+body.ticket-arm #panes{cursor:crosshair}   /* v1.4.0: «Place by lines» waits for a click */
 #rp-hint{display:none;position:absolute;top:10px;left:50%;transform:translateX(-50%);
          z-index:250;background:var(--accent);color:#fff;font-size:11px;
          padding:5px 12px;border-radius:5px;box-shadow:0 4px 14px #0006}
@@ -1293,6 +1294,10 @@ if(embedded){
                               if(msg.keep) goToTime(msg.time); else scrollToTime(msg.time);
                               break;
       case 'style':           onStyleRelayed();                        break;
+      case 'lines-arm':       ticketArmOn(msg);                        break;  // v1.4.0
+      case 'lines-disarm':    ticketArmOff();                          break;
+      case 'lines-set':       ticketLinesSet(msg.lines);               break;
+      case 'lines-clear':     ticketArmOff(); ticketLinesSet([]);      break;
       case 'paste': {         // v1.3.0: a Ctrl+V the page passed to the chart in use
         const shape = readClipText(msg.text);
         if(shape) pasteCopied(shape);
@@ -2947,8 +2952,10 @@ function renderOne(d,ctx,W,H){
     setDash(ctx,d.lineStyle||0);
     ctx.moveTo(0,xy.y); ctx.lineTo(W,xy.y); ctx.stroke(); ctx.setLineDash([]);
     if(d.label){
-      ctx.fillStyle=d.color; ctx.textAlign='center';
-      ctx.fillText(d.label,W/2,xy.y-4); ctx.textAlign='left';
+      // v1.4.0: labelAlign 'left' or 'right' puts it at that side (a trade's lines)
+      const al=d.labelAlign==='left'||d.labelAlign==='right'?d.labelAlign:'center';
+      ctx.fillStyle=d.color; ctx.textAlign=al;
+      ctx.fillText(d.label,al==='left'?6:al==='right'?W-6:W/2,xy.y-4); ctx.textAlign='left';
     }
     if(hl) drawHandle(ctx,W/2,xy.y,d.color,true);
   }
@@ -3493,6 +3500,7 @@ document.getElementById('panes').addEventListener('mousemove',e=>{
   const r=document.getElementById('panes').getBoundingClientRect();
   mousePos={x:e.clientX-r.left, y:e.clientY-r.top};
   noteShift(e);                                     // v1.3.1
+  if(ticketArm){ ticketArmAt(mousePos.x, mousePos.y); return; }   // v1.4.0
   if(draftState){ redrawGhost(); return; }
   if(activeTool==='cursor'){
     const hit=hitTest(mousePos.x,mousePos.y);        // unlocked only — for drag
@@ -3535,6 +3543,7 @@ document.getElementById('panes').addEventListener('mouseleave',()=>{
 
 drawCv.addEventListener('mousedown',e=>{
   if(e.button!==0) return;
+  if(ticketArm) return;                    // v1.4.0: the click places the ticket's lines
   const r=document.getElementById('panes').getBoundingClientRect();
   const cx=e.clientX-r.left, cy=e.clientY-r.top;
   const hit=hitTest(cx,cy);
@@ -3576,6 +3585,12 @@ document.addEventListener('mouseup',()=>{
 });
 
 document.getElementById('panes').addEventListener('click',e=>{
+  if(ticketArm){                                    // v1.4.0: «Place by lines»
+    noteShift(e);
+    const r=document.getElementById('panes').getBoundingClientRect();
+    ticketArmClick(e.clientX-r.left, e.clientY-r.top);
+    return;
+  }
   if(activeTool==='cursor') return;
   noteShift(e);                                     // v1.3.1
   const r=document.getElementById('panes').getBoundingClientRect();
@@ -3954,7 +3969,7 @@ function ctxDelete(){
 function clearDrawings(){
   const yours=[];
   Object.keys(drawings).forEach(k=>{
-    if(drawings[k].locked) return;
+    if(drawings[k].locked||drawings[k].source==='ticket') return;   // v1.4.0: the ticket's stay
     if(isViewerDrawing(drawings[k])) yours.push(k);
     delete drawings[k];
   });
@@ -3964,6 +3979,8 @@ function clearDrawings(){
   if(ws&&ws.readyState===1) yours.forEach(id=>ws.send(JSON.stringify({type:'drawing_deleted',id})));
 }
 function notifyDrawingChanged(d){
+  // v1.4.0: the order ticket's lines are the page's: their price goes to its ticket
+  if(d&&d.source==='ticket'){ postToPage({t:'lines-moved', which:d.which, price:d.price}); return; }
   if(ws&&ws.readyState===1) ws.send(JSON.stringify({type:'drawing_updated',drawing:d}));
 }
 
@@ -5076,12 +5093,92 @@ function keepReplayView(was){
   }catch{}
 }
 
+// ═══════════════════════════════════════════════════════════════
+//  THE ORDER TICKET'S LINES (v1.4.0, a manual backtest's page)
+//  «Place by lines» arms every chart of the page: the entry, the stop one
+//  ATR(14) of this chart away and the target at 2R follow the pointer, and a
+//  click tells the page where. The page's ticket owns the lines: it sends them
+//  here, and a line dropped here goes back to it, never to the server.
+// ═══════════════════════════════════════════════════════════════
+let ticketArm = null;      // {side, kind, atr, quote} while the page waits for a click
+let ticketLines = [];      // [{which, price, label, color, drag}], as the page sent them
+
+function ticketDrawing(l){
+  return {type: 'hline', id: 'ticket_' + l.which, which: l.which, price: l.price,
+          color: l.color || '#58a6ff', lineWidth: 1, lineStyle: 1, label: l.label || '',
+          labelAlign: 'right', locked: false, source: 'ticket',
+          editable: l.drag ? ['price'] : false, deletable: false};
+}
+function putTicketLines(){
+  Object.keys(drawings).forEach(k => { if(drawings[k].source === 'ticket') delete drawings[k]; });
+  ticketLines.forEach(l => {
+    if(l && Number.isFinite(l.price)){ const d = ticketDrawing(l); drawings[d.id] = d; }
+  });
+}
+function ticketLinesSet(lines){
+  ticketLines = Array.isArray(lines) ? lines : [];
+  if(!ticketArm){ putTicketLines(); redrawAll(); }
+}
+function ticketArmOn(msg){
+  ticketArm = {side: msg.side === 'sell' ? 'sell' : 'buy', kind: msg.kind || 'market',
+               atr: Number.isFinite(msg.atr) && msg.atr > 0 ? msg.atr : null,
+               quote: msg.quote || null};
+  document.body.classList.add('ticket-arm');
+}
+function ticketArmOff(){
+  if(!ticketArm) return;
+  ticketArm = null;
+  document.body.classList.remove('ticket-arm');
+  putTicketLines(); redrawAll();
+}
+// The lines a click at *price* would put: the entry (the price itself for a
+// market order), the stop one ATR(14) away (1 % without one), the target at 2R
+function ticketArmLines(price){
+  const a = ticketArm, dir = a.side === 'buy' ? 1 : -1;
+  let entry = price;
+  if(a.kind === 'market' && a.quote) entry = a.side === 'buy' ? a.quote.ask : a.quote.bid;
+  const dist = a.atr != null ? a.atr : Math.abs(entry) * 0.01;
+  return [
+    {which: 'entry', price: entry, label: a.side === 'buy' ? 'Buy' : 'Sell'},
+    {which: 'sl', price: entry - dir * dist, label: 'S/L', color: '#ef5350'},
+    {which: 'tp1', price: entry + dir * 2 * dist, label: 'TP1 2R', color: '#26a69a'},
+  ];
+}
+// The price under the pointer (the magnet's, when it is on). Only the price matters:
+// right of the candles, where the chart names no time, it is the scale's
+function ticketPriceAt(cx, cy){
+  const coord = fromXY(cx, cy);
+  if(coord) return coord.price;
+  try{
+    const wR = panes.main.paneWrap.getBoundingClientRect();
+    const pR = document.getElementById('panes').getBoundingClientRect();
+    const price = mainSeries.coordinateToPrice(cy - (wR.top - pR.top));
+    return price == null || !Number.isFinite(price) ? null : price;
+  }catch{ return null; }
+}
+function ticketArmAt(cx, cy){
+  const price = ticketPriceAt(cx, cy);
+  if(price == null) return;
+  ticketLines = ticketArmLines(price);
+  putTicketLines(); redrawAll();
+}
+function ticketArmClick(cx, cy){
+  const price = ticketPriceAt(cx, cy);
+  if(price == null) return;
+  ticketArm = null;
+  document.body.classList.remove('ticket-arm');
+  postToPage({t: 'lines-placed', price});
+}
+
 // In a page, Space and Shift+→ belong to the page's replay bar
 document.addEventListener('keydown', e => {
   if(!serverReplay || !embedded || snapshot) return;
   const tag = (e.target && e.target.tagName) || '';
   if(/^(INPUT|TEXTAREA|SELECT)$/.test(tag)) return;
   if(e.code === 'Space'){ postToPage({t: 'replay-key', key: 'play'}); e.preventDefault(); }
+  else if(e.key === 'Enter' || e.key === 'Escape'){   // v1.4.0: the ticket's lines
+    postToPage({t: 'ticket-key', key: e.key === 'Enter' ? 'enter' : 'escape'});
+  }
   else if(e.shiftKey && e.key === 'ArrowRight'){
     postToPage({t: 'replay-key', key: 'step'}); e.preventDefault();
   }
@@ -5160,6 +5257,7 @@ function handleMsg(msg){
       setData(msg.bars||[]);
       (msg.indicators||[]).forEach(addIndicator);
       (msg.drawings||[]).forEach(d=>{ drawings[d.id]=d; });
+      if(ticketLines.length) putTicketLines();            // v1.4.0: the ticket's stay
       enforceCandleLimit();   // server already trims; belt-and-braces
       redrawAll();
       if(serverReplay) keepReplayView(wasView); else fitAll();     // v1.4.0
