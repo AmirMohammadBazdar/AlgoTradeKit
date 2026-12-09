@@ -126,6 +126,9 @@ body.light #mb-goto-at{color-scheme:light}
 #mb-pause-label{font-size:10px;color:var(--text2);display:flex;align-items:center;gap:4px;
                 cursor:pointer;white-space:nowrap}
 #mb-status{font-size:11px;color:var(--accent);white-space:nowrap}
+#mb-strategy{font-size:11px;color:var(--muted,#8b949e);white-space:nowrap;overflow:hidden;
+             text-overflow:ellipsis;max-width:46vw}
+#mb-strategy.failed{color:#ef5350}
 body.looker #mbar button,body.looker #mbar select,body.looker #mb-pause-label,
 body.looker #add-chart,body.looker .cell-x{opacity:.45}
 .cell-x{display:none;position:absolute;top:2px;right:4px;z-index:6;width:18px;height:18px;
@@ -265,6 +268,7 @@ body.looker .tb-act button{opacity:.45}
     Pause on fills and closes
   </label>
   <span id="mb-status"></span>
+  <span id="mb-strategy"></span>
 </div>
 
 <div id="page"><div id="empty">loading…</div></div>
@@ -1264,6 +1268,14 @@ function manualRender(){
   const status = document.getElementById('mb-status');
   if(status) status.textContent = mnote && Date.now() < mnote.until ? mnote.text
                                                                    : (st && st.status) || '';
+  // v1.4.0 Part 8: the strategy's walk — walking, or where it stopped
+  const strat = document.getElementById('mb-strategy');
+  if(strat){
+    const s = st && st.strategy;
+    strat.textContent = s && s.text ? 'Strategy: ' + s.text : '';
+    strat.title = strat.textContent;
+    strat.classList.toggle('failed', !!(s && s.state === 'failed'));
+  }
 }
 
 function manualPlay(){
