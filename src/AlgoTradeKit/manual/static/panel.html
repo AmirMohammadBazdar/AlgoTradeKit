@@ -305,6 +305,11 @@ function rowHtml(b){
     if (!b.open) acts += button('open', b.name, 'Open', 'primary');
     acts += button('extend', b.name, 'Extend') + button('rename', b.name, 'Rename')
           + button('delete', b.name, 'Delete', 'danger');
+    // v1.4.0 Part 8: only when the program has a strategy — whether this backtest shows it
+    if (typeof b.strategy === 'boolean') {
+      acts += button('strategy', b.name, b.strategy ? 'Strategy: on' : 'Strategy: off',
+                     b.strategy ? 'primary' : '');
+    }
   }
   return `<tr>`
     + `<td class="name">${esc(b.name)}</td>`
@@ -362,7 +367,8 @@ function renderJobs(){
 }
 function word(job){
   if (job.state === 'running') {
-    return {create: 'making it', open: 'opening it', extend: 'extending it'}[job.kind] || 'working';
+    return {create: 'making it', open: 'opening it', extend: 'extending it',
+            strategy: 'walking'}[job.kind] || 'working';
   }
   return {waiting: 'waiting', done: 'done', failed: 'failed'}[job.state] || job.state;
 }
@@ -510,6 +516,10 @@ document.addEventListener('click', ev => {
   else if (act === 'extend') extendOne(name);
   else if (act === 'rename') renameOne(name);
   else if (act === 'delete') deleteOne(name);
+  else if (act === 'strategy') {
+    const b = backtests.find(x => x.name === name);
+    if (b) send({type: 'strategy', name, on: !b.strategy});
+  }
   else if (act === 'pick') pickOne(el.dataset.symbol);
   else if (act === 'create') createOne();
   else if (act === 'refresh') send({type: 'refresh_symbols'});
