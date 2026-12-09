@@ -4,6 +4,7 @@ A manual backtest's panel — Binance spot's public data, no key.
     python examples/13_manual_backtest.py                     # prints one address: open it
     python examples/13_manual_backtest.py --port 8600         # a fixed port
     python examples/13_manual_backtest.py --folder my_backtests
+    python examples/13_manual_backtest.py --strategy          # a strategy on the charts
     MT5_BRIDGE=127.0.0.1:18812 python examples/13_manual_backtest.py   # MetaTrader's bridge
 
 What it shows (v1.4.0) — the whole of a manual backtest's small file is its last line:
@@ -53,6 +54,21 @@ Under the charts you trade, as on MetaTrader:
   their prices on the axis, which you drag to change them.  A market order or a close
   given while the replay is paused fills at once: the replay plays to the next tick.
 
+With ``--strategy`` the program has a strategy — a textbook moving-average cross that draws
+a line at each crossing and erases it once price takes it out (``MovingAverageLines`` below;
+not one to trade, it is here to show the walk):
+
+* the panel's form has «Strategy on the charts», and each saved backtest a «Strategy: on» /
+  «Strategy: off» button.  On, the backtest walks its strategy each time it opens, as a live
+  session would — ``run()`` over the history, then each closed 15m candle — in the background:
+  ACTIVITY shows how far, and so does the bar under the page's header;
+* each chart's STRATEGY button shows the strategy's drawings as they stood at the replay's
+  time, on any timeframe, its signals as arrows (point at one for its entry, stop and target)
+  and its exits as small marks with their reason.  They move with the replay; a Go to, forward
+  or back, puts them as they stood then;
+* the strategy is a picture: its drawings cannot be dragged or deleted, and it never trades —
+  you do.  One that raises stops where it raised, and the page says where.
+
 The backtests are kept in ``manual_backtests/`` beside this script (or ``--folder``),
 with the candles they share in ``manual_backtests/_data``.  The panel is served on
 127.0.0.1 only: from another machine, use an SSH tunnel.  It needs the network to
@@ -66,24 +82,112 @@ import os
 
 from AlgoTradeKit import ManualBacktest
 from AlgoTradeKit.broker import Broker, BrokerError
+from AlgoTradeKit.indicator import SMA
+from AlgoTradeKit.strategy import BaseStrategy, ExitSignal, Signal
 
-parser = argparse.ArgumentParser(description="A manual backtest's panel.")
-parser.add_argument(
-    "--folder", default=None, help="where backtests are kept (manual_backtests/ beside this script)"
-)
-parser.add_argument("--port", type=int, default=0, help="the panel's port (0: the first free)")
-args = parser.parse_args()
 
-bridge = os.environ.get("MT5_BRIDGE", "").strip()
-try:
-    if bridge:
-        host, _, port = bridge.partition(":")
-        broker = Broker(
-            "metatrader", mode="bridge", host=host or "127.0.0.1", port=int(port or 18812)
+class MovingAverageLines(BaseStrategy):
+    """SMA(9) over SMA(21) on 15m candles.  A cross up gets a line at its candle's low
+    and is a buy, its stop on the line; a cross down gets a line at its candle's high and
+    is a sell.  (A candle that closes on its line gives no signal: no room for a stop.)
+    A close beyond a line erases it, with an exit signal."""
+
+    primary_timeframe = "15m"
+    fast, slow = 9, 21
+    warmup_period = 22
+
+    def prepare_indicators(self, data):
+        df = data[self.primary_timeframe].copy()
+        for column, length in (("_fast", self.fast), ("_slow", self.slow)):
+            enough = len(df) >= length
+            df[column] = SMA(df["close"], length).sma.values if enough else float("nan")
+        data[self.primary_timeframe] = df
+        return data
+
+    def setup(self, data):
+        self.lines = {}  # the lines still standing: key -> (side, price)
+
+    def generate_signals(self, i, data):
+        df = data[self.primary_timeframe]
+        before = df["_fast"].iat[i - 1] - df["_slow"].iat[i - 1]
+        now = df["_fast"].iat[i] - df["_slow"].iat[i]
+        if before <= 0 < now:
+            side, price = "buy", float(df["low"].iat[i])
+        elif before >= 0 > now:
+            side, price = "sell", float(df["high"].iat[i])
+        else:
+            return []
+        opened, close = int(df["timestamp"].iat[i]), float(df["close"].iat[i])
+        key = f"{side}:{opened}"
+        self.lines[key] = (side, price)
+        self.draw(
+            {
+                "type": "trendline",
+                "time1": opened // 1000,  # a drawing's times are Unix seconds
+                "price1": price,
+                "time2": None,  # to the newest candle, while it stands
+                "price2": price,
+                "key": key,
+                "color": "#26a69a" if side == "buy" else "#ef5350",
+            }
         )
-    else:
-        broker = Broker("binance-spot")
-except BrokerError as exc:
-    raise SystemExit(f"The venue could not be reached: {exc}") from exc
+        if close == price:
+            return []
+        risk = abs(close - price)
+        return [
+            Signal(
+                direction="long" if side == "buy" else "short",
+                entry_price=close,
+                stop_loss=price,
+                take_profit=close + 2 * risk if side == "buy" else close - 2 * risk,
+                timestamp=opened,
+                candle_index=i,
+                timeframe=self.primary_timeframe,
+            )
+        ]
 
-ManualBacktest(broker, folder=args.folder, port=args.port).run()
+    def detect_exit_signals(self, i, data):
+        df = data[self.primary_timeframe]
+        opened, close = int(df["timestamp"].iat[i]), float(df["close"].iat[i])
+        out = []
+        for key, (side, price) in list(self.lines.items()):
+            if (side == "buy" and close < price) or (side == "sell" and close > price):
+                del self.lines[key]
+                self.erase(key)
+                out.append(ExitSignal("line taken out", close, opened, i))
+        return out
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="A manual backtest's panel.")
+    parser.add_argument(
+        "--folder",
+        default=None,
+        help="where backtests are kept (manual_backtests/ beside this script)",
+    )
+    parser.add_argument("--port", type=int, default=0, help="the panel's port (0: the first free)")
+    parser.add_argument(
+        "--strategy",
+        action="store_true",
+        help="give the backtests a strategy to show on the charts",
+    )
+    args = parser.parse_args()
+
+    bridge = os.environ.get("MT5_BRIDGE", "").strip()
+    try:
+        if bridge:
+            host, _, port = bridge.partition(":")
+            broker = Broker(
+                "metatrader", mode="bridge", host=host or "127.0.0.1", port=int(port or 18812)
+            )
+        else:
+            broker = Broker("binance-spot")
+    except BrokerError as exc:
+        raise SystemExit(f"The venue could not be reached: {exc}") from exc
+
+    strategy = MovingAverageLines if args.strategy else None
+    ManualBacktest(broker, folder=args.folder, port=args.port, strategy=strategy).run()
+
+
+if __name__ == "__main__":
+    main()
