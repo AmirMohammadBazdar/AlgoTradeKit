@@ -663,8 +663,47 @@ class SimulationStepper:
         margin.  It fills at a later tick: a market order at the next one.
         Anything else raises ``OrderRefused`` with the reason in words.
         """
+        entry, lots, level_lots, contract = self._checked_order(order, at_ms, "place")
+        ticket = self.trade_id_seq
+        self.trade_id_seq += 1
+        self._orders[ticket] = _PendingRecord(ticket, int(at_ms), order, lots, level_lots, contract)
+        return ticket
+
+    def preview(self, order: Order, at_ms: int) -> dict:
+        """
+        What ``place`` would make of *order* at *at_ms*, without placing it
+        (v1.4.0: an order ticket shows it before you place).  A dict of
+        ``entry`` (a market order's: the last tick's ask for a buy, bid for a
+        sell), ``lots``, ``target_lots`` (each target's), ``margin`` and
+        ``commission`` (what its fill would lock and charge there), ``risk`` (the
+        money its stop loses on those lots; 0 without a stop) and ``target_r``
+        (each target's distance from the entry in R; ``None`` without a stop).
+        The same checks as ``place``, which raise ``OrderRefused``.
+        """
+        entry, lots, level_lots, contract = self._checked_order(order, at_ms, "preview")
+        margin = hand_margin(lots, entry, contract, self.config)
+        commission, _ = hand_commission(lots, entry, contract, self.config)
+        stop = order.stop_loss
+        distance = abs(entry - stop) if stop is not None else 0.0
+        return {
+            "entry": entry,
+            "lots": lots,
+            "target_lots": list(level_lots),
+            "margin": margin,
+            "commission": commission,
+            "risk": lots * contract * distance,
+            "target_r": [
+                abs(t.price - entry) / distance if distance > 0 else None for t in order.targets
+            ],
+        }
+
+    def _checked_order(
+        self, order: Order, at_ms: int, name: str
+    ) -> tuple[float, float, tuple[float, ...], float]:
+        """``place``'s checks: the entry, the lots, each target's lots and the
+        contract size of *order* at *at_ms*, or ``OrderRefused``."""
         if not isinstance(order, Order):
-            raise TypeError(f"place() takes an Order, got {order!r}.")
+            raise TypeError(f"{name}() takes an Order, got {order!r}.")
         self._hand_ready(at_ms)
         config = self.config
         bid, ask = self._last_bid, self._last_ask
@@ -682,10 +721,14 @@ class SimulationStepper:
         lots = hand_lots(order.size, entry, order.stop_loss, self.balance, config)
         level_lots = hand_level_lots(order.targets, lots, config)
         self._check_margin(lots, entry, contract)
-        ticket = self.trade_id_seq
-        self.trade_id_seq += 1
-        self._orders[ticket] = _PendingRecord(ticket, int(at_ms), order, lots, level_lots, contract)
-        return ticket
+        return entry, lots, level_lots, contract
+
+    @property
+    def last_quote(self) -> tuple[float, float] | None:
+        """The last tick's ``(bid, ask)``, or ``None`` before the first (v1.4.0)."""
+        if self._last_bid is None or self._last_ask is None:
+            return None
+        return self._last_bid, self._last_ask
 
     def modify(
         self,
