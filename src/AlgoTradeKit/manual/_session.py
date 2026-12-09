@@ -493,6 +493,19 @@ class ManualSession:
             self._stepper.cancel(ticket)
             self._write({"action": "cancel", "at": self._clock, "ticket": ticket})
 
+    def preview(self, order: Order) -> dict:
+        """What :meth:`place` would make of *order* now, without placing it or
+        writing anything: ``SimulationStepper.preview``'s numbers (v1.4.0 Part 7)."""
+        with self._lock:
+            self._ready()
+            return self._stepper.preview(order, self._clock)
+
+    @property
+    def quote(self) -> tuple[float, float] | None:
+        """The last tick's ``(bid, ask)``, or ``None`` before the first."""
+        with self._lock:
+            return self._stepper.last_quote
+
     # ------------------------------------------------------------------
     # For the replay (``_replay``, v1.4.0 Part 6)
     # ------------------------------------------------------------------
