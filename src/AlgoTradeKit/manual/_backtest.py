@@ -82,7 +82,7 @@ SIZE_MODES = (SIZE_LOTS, SIZE_RISK_PERCENT, SIZE_RISK_MONEY, SIZE_VALUE)
 _AHEAD_MS = 14 * 3_600_000
 _BAD_NAME = re.compile(r'[\\/:*?"<>|\x00-\x1f]')
 _DATE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_EDITS = ("create", "open", "extend", "rename", "delete", "refresh_symbols")
+_EDITS = ("create", "open", "extend", "rename", "delete", "refresh_symbols", "strategy")
 
 
 class _Refused(Exception):
@@ -325,6 +325,8 @@ class ManualBacktest:
             self._rename(str(message.get("name") or ""), message.get("to"))
         elif kind == "delete":
             self._delete(str(message.get("name") or ""))
+        elif kind == "strategy":
+            self._set_strategy(str(message.get("name") or ""), bool(message.get("on")))
 
     def _hello(self, editor: bool) -> dict:
         name = str(getattr(self.broker, "name", "") or type(self.broker).__name__)
@@ -399,9 +401,9 @@ class ManualBacktest:
             backtest = opened.get(path.name)
             try:
                 if backtest is not None:
-                    row = backtest.row()
+                    row = backtest.row(self.strategy is not None)
                 else:
-                    row = _file_row(path, self._venue)
+                    row = _file_row(path, self._venue, self.strategy is not None)
             except Exception as exc:  # a broken file: listed, with what is wrong
                 row = {"name": path.name, "error": f"unreadable: {_words(exc)}"}
             row["busy"] = busy.get(path.name)
@@ -449,9 +451,7 @@ class ManualBacktest:
                 with self._lock:
                     if job.name is not None:
                         self._busy.pop(job.name, None)
-                    finished = [j for j in self._jobs if j.state in ("done", "failed")]
-                    for old in finished[:-JOBS_KEPT]:
-                        self._jobs.remove(old)
+                    self._trim_jobs()
                 self._idle.set()
                 self._send_jobs()
                 self._send_list()
@@ -647,6 +647,8 @@ class ManualBacktest:
         session._listen(backtest.changed)
         backtest.push_report()
         replay.start()
+        if self.strategy is not None and session.settings.get("strategy_on_charts"):
+            replay.post("strategy_setting", True)  # the walk, beside the replay (Part 8)
         if session.mismatches:
             more = (
                 f" (and {len(session.mismatches) - 1} more)" if len(session.mismatches) > 1 else ""
@@ -839,6 +841,69 @@ class ManualBacktest:
             log.warning("manual backtest %s: the report: %s", backtest.name, exc)
         self._send_list()
 
+    def _set_strategy(self, name: str, on: bool) -> None:
+        """«Strategy on the charts» on a saved backtest (Q8.3 a): on, its strategy walks
+        at each opening (and now, when it is open); off, it does not run there."""
+        if self.strategy is None:
+            raise _Refused("This program has no strategy.")
+        path = self._folder_of(name)
+        with self._lock:
+            busy = self._busy.get(name)
+            opened = next((b for b in self._open.values() if b.name == name), None)
+        if busy:
+            raise _Refused(f"«{name}» is busy ({busy}): wait until it is done.")
+        if opened is not None:
+            opened.session._update_settings(strategy_on_charts=on)
+            opened.replay.post("strategy_setting", on)
+        else:
+            settings = read_json(path / SESSION_FILE)
+            settings["strategy_on_charts"] = on
+            write_json(path / SESSION_FILE, settings)
+        self._send_list()
+
+    def _walk_progressed(self, replay: Replay, walk: Any) -> None:
+        """The strategy's walk in the panel's ACTIVITY (the walk's thread): a row of its
+        own, beside the downloads, which it never holds up."""
+        with self._lock:
+            job = walk.job
+            if walk.state == "walking" and (job is None or job.state != "running"):
+                job = _Job(self, next(self._job_ids), "strategy",
+                           f"{replay.symbol}: the strategy", None, lambda job: None)  # fmt: skip
+                job.state = "running"
+                walk.job = job
+                self._jobs.append(job)
+            if job is None:
+                return
+            if walk.state == "walking":
+                job.text, job.done, job.total = walk.progress_text(), walk.done, walk.total
+            elif job.state == "running":
+                if walk.state == "done":
+                    job.state, job.text = "done", "Ready."
+                elif walk.state == "failed":
+                    job.state, job.text = "failed", walk.text[:1].upper() + walk.text[1:]
+                else:
+                    job.state, job.text = "done", "Stopped."
+                job.done = job.total
+                self._trim_jobs()
+        self._send_jobs()
+
+    def _walk_ended(self, walk: Any) -> None:
+        """«Strategy on the charts» turned off while it walked."""
+        with self._lock:
+            job = walk.job
+            if job is None or job.state != "running":
+                return
+            job.state, job.text = "done", "Stopped: the strategy is off for this backtest."
+            self._trim_jobs()
+        self._send_jobs()
+
+    def _trim_jobs(self) -> None:
+        """The newest ``JOBS_KEPT`` finished jobs stay listed."""
+        with self._lock:
+            finished = [j for j in self._jobs if j.state in ("done", "failed")]
+            for old in finished[:-JOBS_KEPT]:
+                self._jobs.remove(old)
+
     def _folder_of(self, name: str) -> Path:
         if not name or name.startswith(("_", ".")) or _BAD_NAME.search(name):
             raise _Refused(f"No backtest «{name}» here.")
@@ -908,7 +973,7 @@ class _Open:
         self.replay.stop()
         self.session.save()
 
-    def row(self) -> dict:
+    def row(self, strategy: bool = False) -> dict:
         session = self.session
         settings = session.settings
         tickets = {t.trade_id for t in session.trades}
@@ -920,6 +985,7 @@ class _Open:
             session.balance - float(settings["balance"]),
             open_=True,
             other=False,
+            strategy=strategy,
         ) | {"id": self.bid}
 
 
@@ -1033,7 +1099,7 @@ def _cache_only(settings: dict, cache: Path) -> Any:
     return _CacheOnly(settings, cache)
 
 
-def _file_row(path: Path, venue: str) -> dict:
+def _file_row(path: Path, venue: str, strategy: bool = False) -> dict:
     """A backtest that is not open, from its files: its journal's check lines give
     its closes and the balance after them."""
     settings = read_json(path / SESSION_FILE)
@@ -1052,11 +1118,20 @@ def _file_row(path: Path, venue: str) -> dict:
         net,
         open_=False,
         other=_venue_of(settings) != venue,
+        strategy=strategy,
     ) | {"id": settings.get("id")}
 
 
 def _row(
-    name: str, settings: dict, clock: int, trades: int, net: float, *, open_: bool, other: bool
+    name: str,
+    settings: dict,
+    clock: int,
+    trades: int,
+    net: float,
+    *,
+    open_: bool,
+    other: bool,
+    strategy: bool = False,
 ) -> dict:
     start, end = int(settings["start_ms"]), int(settings["end_ms"])
     return {
@@ -1073,7 +1148,12 @@ def _row(
         "opened": settings.get("opened"),
         "created": settings.get("created"),
         "open": open_,
-    }
+    } | (
+        # Only when the program has a strategy: whether this backtest shows it (Part 8)
+        {"strategy": bool(settings.get("strategy_on_charts"))}
+        if strategy
+        else {}
+    )
 
 
 def _saved_charts(path: Path) -> dict:
