@@ -35,6 +35,12 @@ order would be before it is placed (``ManualSession.preview``), and every chart
 shows each position's and order's lines, which a page with the key drags.  A
 market order or a close by hand given while the replay is paused fills at once:
 the replay plays to the next tick (Q7.5 b).
+
+The strategy (Part 8), when the backtest shows it («Strategy on the charts»):
+it walks on a thread of its own (``StrategyWalk``), and each chart with its
+«STRATEGY» switch on shows its drawings as they stood at the replay's time and
+its signals whose candle has closed — never what it did later.  It is a
+picture: it never trades, and its drawings go back where they were.
 """
 
 from __future__ import annotations
@@ -47,6 +53,7 @@ import threading
 import time
 from collections.abc import Callable
 from datetime import datetime, timezone
+from functools import partial
 from typing import Any
 
 from ..data._utils import TIMEFRAME_MS, normalize_timeframe
@@ -64,6 +71,7 @@ from ._charts import (
 from ._journal import JOURNAL_FILE, Saver, read_json, read_lines, write_json
 from ._server import ChartView, page_channel
 from ._session import TICKS_VENUE
+from ._strategy import StrategyWalk
 from ._trading import (
     changes_from,
     chart_atr,
@@ -169,6 +177,8 @@ class Replay:
         self._lines: dict[str, dict] = {}
         self._trades_sent: tuple | None = None
         self._journal_sent = -1
+        # The strategy (Part 8): its walk, when the backtest shows it (Q8.3 a)
+        self.walk: StrategyWalk | None = None
 
     # ------------------------------------------------------------------
     # Made, started, stopped (any thread but the replay's own)
@@ -193,6 +203,7 @@ class Replay:
             for drawing in spec.get("drawings") or ():
                 if _drawing_ok(drawing):
                     feed.add_drawing(drawing)
+            feed.strategy_on = spec.get("strategy") is True
             self.feeds[vid] = feed
         if not self.feeds:
             feed = self._new_feed("v1", "1m")
@@ -225,6 +236,8 @@ class Replay:
     def stop(self) -> None:
         """No more replay: its thread ends, ``charts.json`` is written now."""
         self._stopped = True
+        if self.walk is not None:
+            self.walk.stop(wait=0)
         self._queue.put(None)
         thread = self._thread
         if thread is not None and thread is not threading.current_thread():
@@ -309,7 +322,15 @@ class Replay:
             if self.status.startswith("The end"):
                 self.status = ""
             self._ahead()
+            if self.walk is not None:  # the strategy walks on from where it ended
+                self.walk.extend(self.candles.frame, self.session.end_ms)
+                self._strategy_all()
             self._state()
+        elif kind == "strategy":  # the walk moved on, ended or failed
+            self._strategy_all()
+            self._state()
+        elif kind == "strategy_setting":  # the panel's «Strategy on the charts» (Q8.3 a)
+            self._strategy_setting(bool(args[0]))
 
     # ------------------------------------------------------------------
     # The page's requests
@@ -465,6 +486,122 @@ class Replay:
             return
         self._trades_changed()
         self._state()
+
+    # ------------------------------------------------------------------
+    # The strategy (Part 8)
+    # ------------------------------------------------------------------
+
+    def _start_walk(self) -> None:
+        session = self.session
+        self.walk = StrategyWalk(
+            self.owner.strategy,
+            self.candles.frame,
+            session.start_ms,
+            session.end_ms,
+            progress=self._walk_progress,
+        )
+        self.walk.start()
+
+    def _walk_progress(self, walk: StrategyWalk) -> None:
+        """The walk's thread: its progress in the panel, its news to this thread."""
+        self.owner._walk_progressed(self, walk)
+        self.post("strategy")
+
+    def _strategy_setting(self, on: bool) -> None:
+        """The panel's «Strategy on the charts» on this backtest (Q8.3 a): on, its
+        strategy walks and each chart has its switch; off, neither."""
+        if on and self.walk is None and self.owner.strategy is not None:
+            self._start_walk()
+        elif not on and self.walk is not None:
+            walk, self.walk = self.walk, None
+            walk.stop(wait=0)
+            self.owner._walk_ended(walk)
+        clock = self.session.clock
+        for feed in self.feeds.values():
+            self._show_strategy(feed, clock, whole=True)
+            self._send_switch(feed)
+        self._state()
+
+    def _strategy_all(self) -> None:
+        clock = self.session.clock
+        for feed in self.feeds.values():
+            self._show_strategy(feed, clock)
+
+    def _show_strategy(
+        self, feed: ChartFeed, clock: int, *, whole: bool = False, send: bool = True
+    ) -> None:
+        """A chart's strategy at *clock* (Q7.1 a): its drawings as they stood after the
+        last candle of its timeframe that closed at or before *clock*, and the signals
+        whose candle had closed, as markers; nothing with the chart's switch off.
+        *send* false: a whole init follows, which carries the drawings (the markers
+        are sent after it)."""
+        walk = self.walk
+        on = feed.strategy_on and walk is not None and walk.ready
+        bars = feed.chart._bars
+        first = bars[0]["time"] if bars else None
+        count = (walk.count_at(clock), first) if on else None
+        if not whole and count == feed.strategy_count:
+            return
+        feed.strategy_count = count
+        drawings = (
+            {sid: _strategy_drawing(sid, d) for sid, d in walk.drawings_at(clock).items()}
+            if on
+            else {}
+        )
+        chart, old = feed.chart, feed.strategy_shown
+        out: list[dict] = []
+        shown, chart._shown = chart._shown, False  # sent below, the cache refreshed once
+        try:
+            for sid in old.keys() - drawings.keys():
+                chart.remove_drawing(sid)
+                out.append({"type": "remove_drawing", "id": sid})
+            for sid, drawing in drawings.items():
+                was = old.get(sid)
+                if was == drawing:
+                    continue
+                if was is not None:
+                    chart.remove_drawing(sid)
+                    out.append({"type": "remove_drawing", "id": sid})
+                made = _Drawn(dict(drawing))
+                chart._add_drawing(made)
+                out.append({"type": "add_drawing", "drawing": made.to_dict()})
+        finally:
+            chart._shown = shown
+        feed.strategy_shown = drawings
+        if send and shown and out:
+            for message in out:
+                feed.view.send(message)
+            chart._refresh_init_cache()
+        # A marker before the chart's first candle would sit on it: not sent
+        markers = (
+            [m for m in map(partial(_marker, feed), walk.markers_at(clock)) if m["time"] >= first]
+            if on and first is not None
+            else []
+        )
+        if markers != feed.markers_shown or whole:
+            feed.markers_shown = markers
+            if send:
+                self._send_markers(feed)
+
+    def _send_markers(self, feed: ChartFeed) -> None:
+        feed.view.send({"type": "markers", "markers": feed.markers_shown})
+
+    def _send_switch(self, feed: ChartFeed) -> None:
+        """The chart's «STRATEGY» button: there when the backtest shows its strategy."""
+        feed.view.send(
+            {"type": "strategy_switch", "available": self.walk is not None, "on": feed.strategy_on}
+        )
+
+    def _strategy_drawing_edited(self, feed: ChartFeed, kind: str, did: str) -> None:
+        """A page moved, locked or deleted a strategy's drawing: it goes back (Q7.2 a,
+        the strategy is a picture; its hooks for chart edits are not called)."""
+        known = next((d for d in feed.chart._drawings if d.id == did), None)
+        if known is None:
+            return
+        if kind == "drawing_deleted":
+            feed.view.send({"type": "add_drawing", "drawing": known.to_dict()})
+        else:
+            feed.view.send({"type": "update_drawing", "drawing": known.to_dict()})
 
     def _send_trading(self) -> None:
         """What the ticket needs of the symbol and the backtest (kept for every
@@ -659,8 +796,11 @@ class Replay:
         bars = feed.fold(self.candles, clock, forming)
         if whole:
             feed.indicator_points(force=True)
+            self._show_strategy(feed, clock, whole=True, send=False)
             feed.chart._send_init()
+            self._send_markers(feed)
             return
+        self._show_strategy(feed, clock)
         points, new = feed.indicator_points()
         for payload in new:
             feed.view.send({"type": "add_indicator", "indicator": payload})
@@ -674,7 +814,9 @@ class Replay:
         forming = self._forming(clock)
         for feed in self.feeds.values():
             feed.rebuild(self.candles, clock, forming)
+            self._show_strategy(feed, clock, whole=True, send=False)
             feed.chart._send_init()
+            self._send_markers(feed)
 
     def _forming(self, clock: int) -> tuple | None:
         """The minute being played at *clock*: ``(minute, open, high, low, close,
@@ -778,7 +920,10 @@ class Replay:
         chart._shown = True
         if self._lines:  # a chart added later: the trades' lines as the others have them
             self._put_lines(feed, {}, self._lines)
+        self._show_strategy(feed, self.session.clock, whole=True, send=False)
         chart._send_init()
+        self._send_markers(feed)
+        self._send_switch(feed)
 
     def _add_chart(self, timeframe: Any) -> None:
         timeframe = _timeframe(timeframe)
@@ -853,6 +998,13 @@ class Replay:
         chart = feed.chart
         if kind == "replay_arm":
             return  # the chart's own replay is not this page's
+        if kind == "strategy":  # the chart's «Strategy» switch
+            if editor and self.walk is not None:
+                feed.strategy_on = bool(message.get("on"))
+                self._show_strategy(feed, self.session.clock, whole=True)
+                self._send_switch(feed)
+                self._changed()
+            return
         if kind == "set_timeframe":
             if not editor:
                 return
@@ -864,7 +1016,9 @@ class Replay:
             feed.timeframe = timeframe
             clock = self.session.clock
             feed.rebuild(self.candles, clock, self._forming(clock))
+            self._show_strategy(feed, clock, whole=True, send=False)
             chart._send_init()
+            self._send_markers(feed)
             self._layout_changed()
             self._state()
             return
@@ -885,6 +1039,8 @@ class Replay:
                 did = payload.get("id") if isinstance(payload, dict) else message.get("id")
                 if is_trade_line(did) and did in self._lines:
                     self._line_moved(feed, kind, did, message)
+                elif did in feed.strategy_shown:
+                    self._strategy_drawing_edited(feed, kind, did)
                 else:
                     self._drawing(feed, kind, message)
             return
@@ -986,6 +1142,7 @@ class Replay:
                 "status": self.status,
                 "waiting": self.waiting is not None,
                 "charts": {vid: feed.counts() for vid, feed in self.feeds.items()},
+                "strategy": self.walk.status() if self.walk is not None else None,
                 **self._account(),
             },
         )
@@ -1051,6 +1208,25 @@ class Replay:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _strategy_drawing(sid: str, drawing: dict) -> dict:
+    """A strategy's drawing as these charts show it: the program's, never the viewer's
+    to change (Q7.2 a: the strategy is a picture)."""
+    out = {k: v for k, v in drawing.items() if k not in ("key", "editable", "deletable")}
+    out.update(id=sid, source="server", editable=False, deletable=False)
+    if out.get("title") is not None and not isinstance(out["title"], str):
+        out["title"] = str(out["title"])  # what the chart takes: never a refusal mid-replay
+    return out
+
+
+def _marker(feed: ChartFeed, marker: dict) -> dict:
+    """A signal's marker on *feed*'s candles: at the candle of its timeframe that holds
+    the signal's candle (Unix seconds)."""
+    at = int(bucket_start(int(marker["time"]), feed.timeframe, feed._origin)) // 1000
+    out = {k: v for k, v in marker.items() if k not in ("time", "closed")}
+    out["time"] = at
+    return out
 
 
 def _answer(out: dict, request: Any) -> dict:
