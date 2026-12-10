@@ -119,6 +119,42 @@ table.data-tbl td.dd-max{background:#f8514912;color:var(--red)}
          border-radius:50%;animation:spin .8s linear infinite}
 @keyframes spin{to{transform:rotate(360deg)}}
 
+/* ── What if (a manual backtest's report, v1.4.0) ────────────── */
+#wi-status{font-size:11px;color:var(--text2)}
+#wi-status.bad{color:var(--red)}
+#wi-chart-wrap{position:relative;width:100%;height:260px;margin:16px 0 8px}
+.wi-sub{font-size:11px;font-weight:600;color:var(--text3);text-transform:uppercase;
+        letter-spacing:.05em;margin:14px 0 8px}
+.wi-name{display:flex;align-items:center;gap:6px}
+.wi-dot{width:9px;height:9px;border-radius:50%;flex-shrink:0}
+.wi-exits{font-size:10px;color:var(--text3);font-family:'Segoe UI',system-ui,sans-serif}
+.wi-btn{font-size:11px;padding:2px 8px;border-radius:4px;border:1px solid var(--border);
+        background:var(--bg3);color:var(--text2);cursor:pointer;margin-left:4px}
+.wi-btn:hover{border-color:var(--accent);color:var(--text)}
+.wi-keep{font-size:11px;color:var(--text2);font-family:'Segoe UI',system-ui,sans-serif;
+         white-space:nowrap;cursor:pointer}
+table.data-tbl td.wi-open{color:var(--text3)}
+table.data-tbl td.wi-shown{background:var(--accent)14}
+.wi-in{width:84px;background:var(--bg3);color:var(--text);border:1px solid var(--border);
+       border-radius:4px;padding:2px 4px;font-family:'Courier New',monospace;font-size:12px}
+.wi-in.edited{border-color:var(--yellow)}
+.wi-tag{font-size:10px;color:var(--yellow);margin-left:4px}
+body.looker #wi-add,body.looker .wi-btn{opacity:.45}
+#wi-veil{position:fixed;inset:0;background:#0009;display:none;align-items:center;
+         justify-content:center;z-index:300}
+#wi-veil.open{display:flex}
+#wi-dlg{background:var(--bg2);border:1px solid var(--border);border-radius:10px;padding:16px 18px;
+        min-width:320px;max-width:96vw;font-size:12px}
+#wi-dlg h3{font-size:13px;margin-bottom:10px}
+.wi-row{display:flex;align-items:center;gap:6px;margin:7px 0;flex-wrap:wrap}
+.wi-row label{color:var(--text2);min-width:58px}
+.wi-row select,.wi-row input{background:var(--bg3);color:var(--text);border:1px solid var(--border);
+       border-radius:4px;padding:3px 5px;font-size:12px}
+.wi-row input[type=number]{width:66px}
+#wi-dlg-name{width:220px}
+#wi-dlg-err{color:var(--red);min-height:16px;margin-top:6px}
+.wi-dlg-btns{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}
+
 /* ── Print styles ────────────────────────────────────────────── */
 @media print{
   #header{position:relative;background:white;color:#000;border-color:#ccc}
@@ -129,6 +165,7 @@ table.data-tbl td.dd-max{background:#f8514912;color:var(--red)}
   .kpi{background:#f5f5f5!important}
   table.data-tbl th,table.data-tbl td{color:#333!important;border-color:#ccc!important}
   .toggle-btn,.chart-controls,.chart-hint{display:none}
+  .wi-btn,.wi-keep,#wi-veil{display:none!important}
 }
 </style>
 </head>
@@ -180,6 +217,38 @@ table.data-tbl td.dd-max{background:#f8514912;color:var(--red)}
       </div>
       <div class="section-body">
         <div id="equity-chart-wrap"><canvas id="equity-chart"></canvas></div>
+      </div>
+    </div>
+
+    <!-- What if: a manual backtest's report only (v1.4.0) — its server sends it -->
+    <div class="section" id="sec-whatif" style="display:none">
+      <div class="section-hdr">
+        <h2>What if</h2>
+        <div class="chart-controls">
+          <span id="wi-status"></span>
+          <button class="toggle-btn" id="wi-add" onclick="wiOpenScenario(null)">＋ Scenario</button>
+        </div>
+      </div>
+      <div class="section-body">
+        <div class="tbl-wrap">
+          <table class="data-tbl" id="wi-table">
+            <thead><tr>
+              <th>Scenario</th><th class="r">Trades</th><th class="r">Win%</th>
+              <th class="r">Net</th><th class="r">Max DD</th><th class="r">From start</th>
+              <th class="r">PF</th><th class="r">Avg R</th><th></th>
+            </tr></thead>
+            <tbody id="wi-tbody"></tbody>
+          </table>
+        </div>
+        <div id="wi-chart-wrap"><canvas id="wi-chart"></canvas></div>
+        <div class="wi-sub">Each trade's R in each scenario — its S/L and targets can be
+          changed here, for the what-if only</div>
+        <div class="tbl-wrap">
+          <table class="data-tbl" id="wi-trades">
+            <thead id="wi-trades-head"></thead>
+            <tbody id="wi-trades-body"></tbody>
+          </table>
+        </div>
       </div>
     </div>
 
@@ -304,6 +373,9 @@ table.data-tbl td.dd-max{background:#f8514912;color:var(--red)}
   </div><!-- /report-content -->
 </div><!-- /main -->
 
+<!-- What if: a scenario of one's own (v1.4.0) -->
+<div id="wi-veil"><div id="wi-dlg"></div></div>
+
 <!-- Trade tooltip — hover previews it, a click pins it (see pinTooltip) -->
 <div id="trade-tooltip">
   <button id="tt-close" onclick="closePinnedTooltip()" title="Close">✕</button>
@@ -350,7 +422,9 @@ function wsConnect() {
   // v1.4.0: the socket is `ws` beside this page's own address, so the report works under
   // a path (a manual backtest's /s/<id>/report/) as at its server's root (/ws).
   const base = (location.pathname || '/').replace(/[^/]*$/, '');
-  ws = new WebSocket(`ws://${location.host}${base}ws`);
+  // v1.4.0: the key the page was opened with (a manual backtest's what-if changes things)
+  const key = new URLSearchParams(location.search || '').get('key');
+  ws = new WebSocket(`ws://${location.host}${base}ws${key ? '?key=' + encodeURIComponent(key) : ''}`);
   ws.onopen = () => { dot.className = 'live'; };
   ws.onclose = () => { dot.className = ''; setTimeout(wsConnect, 2000); };
   ws.onerror = () => ws.close();
@@ -363,6 +437,19 @@ function handleMsg(msg) {
   if (msg.type === 'report_data') {
     reportData = msg;
     renderReport(msg);
+  } else if (msg.type === 'whatif') {           // v1.4.0: a manual backtest's what-if
+    whatif = msg;
+    renderWhatIf();
+  } else if (msg.type === 'whatif_progress') {
+    wiStatus(msg.text || '');
+  } else if (msg.type === 'access') {
+    wiCanEdit = msg.edit !== false;
+    document.body.classList.toggle('looker', !wiCanEdit);
+    if (whatif) renderWhatIf();
+  } else if (msg.type === 'done' || msg.type === 'refused') {
+    const answer = wiAsked[msg.id];
+    if (answer) { delete wiAsked[msg.id]; answer(msg); }
+    else if (msg.type === 'refused') wiStatus(msg.text || 'Refused', true);
   }
 }
 
@@ -1016,6 +1103,406 @@ function toggleSeries(key) {
   }
   equityChart.update('none');
 }
+
+// ═══════════════════════════════════════════════════════════════
+//  What if (a manual backtest's report, v1.4.0)
+//  The same trades under other ways of managing them, worked out by the
+//  server: a row per scenario, their balance curves on one chart, each trade's
+//  R in each.  With the page's key a trade's S/L and targets change here (for
+//  the what-if only), and scenarios of one's own are kept.
+//  A trade is a position, all its slices together: the rows count trades.
+// ═══════════════════════════════════════════════════════════════
+let whatif = null;            // the server's last «whatif» message
+let wiCanEdit = true;         // this page has the key (the server says)
+let wiChart = null;
+let wiNextId = 1;
+const wiAsked = {};           // a request's id → what to do with its answer
+const wiRows = {};            // a scenario's id → its row of the table
+const wiInputs = {};          // '<ticket>:sl|tp1|tp2|tp3' → its field
+const wiDlg = {};             // the scenario dialog's fields
+const WI_LOOK_ONLY = 'This page only looks: open it with its key.';
+const WI_COLORS = ['#58a6ff', '#3fb950', '#e3b341', '#bc8cff', '#f85149', '#22d3ee',
+                   '#d29922', '#ff7b72', '#79c0ff', '#7ee787', '#ffa657', '#a5d6ff'];
+
+function wiEl(tag, cls, text){
+  const el = document.createElement(tag);
+  if(cls) el.className = cls;
+  if(text != null) el.textContent = text;
+  return el;
+}
+function wiSend(message, answer){
+  if(!ws || ws.readyState !== 1){ wiStatus('Not connected: try again in a moment.', true); return; }
+  const id = wiNextId++;
+  if(answer) wiAsked[id] = answer;
+  ws.send(JSON.stringify({...message, id}));
+}
+function wiAllowed(){
+  if(wiCanEdit) return true;
+  wiStatus(WI_LOOK_ONLY, true);
+  return false;
+}
+function wiStatus(text, bad = false){
+  const el = document.getElementById('wi-status');
+  if(!el) return;
+  el.textContent = text;
+  el.className = bad ? 'bad' : '';
+}
+function wiPrice(v){
+  if(v == null) return '';
+  return Number(v).toFixed(whatif && whatif.digits != null ? whatif.digits : 2);
+}
+function wiR(v){ return v == null ? '—' : (v >= 0 ? '+' : '') + v.toFixed(2) + 'R'; }
+function wiAt(at){ return typeof at === 'number' ? `${at}R` : String(at).toUpperCase(); }
+// «50 % at TP1, stop to entry · the rest at TP2»
+function wiExitsText(exits){
+  if(!exits) return 'the trades as you managed them';
+  const n = exits.length;
+  return exits.map((e, i) => {
+    const share = i === n - 1 ? (n === 1 ? 'all' : 'the rest') : `${Math.round(e[1] * 1000) / 10} %`;
+    let text = `${share} at ${wiAt(e[0])}`;
+    if(e[2] === 'entry') text += ', stop to entry';
+    else if(e[2] === 'previous') text += `, stop to exit ${i}`;
+    return text;
+  }).join(' · ');
+}
+function wiColor(sid){
+  const i = whatif ? whatif.scenarios.findIndex(s => s.id === sid) : 0;
+  return WI_COLORS[Math.max(i, 0) % WI_COLORS.length];
+}
+
+function renderWhatIf(){
+  const sec = document.getElementById('sec-whatif');
+  if(!whatif){ sec.style.display = 'none'; return; }
+  sec.style.display = 'block';
+  if(whatif.working) wiStatus('Working out the scenarios…');
+  renderWiTable();
+  renderWiChart();
+  renderWiTrades();
+}
+
+// A row per scenario: its results where the replay stands
+function renderWiTable(){
+  const tbody = document.getElementById('wi-tbody');
+  tbody.innerHTML = '';
+  Object.keys(wiRows).forEach(k => delete wiRows[k]);
+  whatif.scenarios.forEach(s => {
+    const tr = wiEl('tr');
+    const name = wiEl('td', whatif.shown === s.id ? 'wi-shown' : null);
+    const line = wiEl('div', 'wi-name');
+    const dot = wiEl('span', 'wi-dot');
+    dot.style.background = wiColor(s.id);
+    line.appendChild(dot);
+    line.appendChild(wiEl('span', null, s.name));
+    name.appendChild(line);
+    name.appendChild(wiEl('div', 'wi-exits', wiExitsText(s.exits)));
+    tr.appendChild(name);
+    const cell = (text, kind) => { tr.appendChild(wiEl('td', 'r ' + (kind || ''), text)); };
+    if(s.state !== 'done'){
+      for(let k = 0; k < 7; k++) cell('…');
+    } else {
+      cell(s.open ? `${s.trades} + ${s.open} open` : String(s.trades));
+      cell(s.win_rate == null ? '—' : s.win_rate.toFixed(1) + '%',
+           s.win_rate == null ? '' : clsWR(s.win_rate));
+      cell(money(s.net), cls(s.net));
+      cell(s.dd_peak > 0 ? `-${s.dd_peak.toFixed(2)}%` : '0.00%', s.dd_peak > 0 ? 'neg' : '');
+      cell(s.dd_start > 0 ? `-${s.dd_start.toFixed(2)}%` : '0.00%', s.dd_start > 0 ? 'neg' : '');
+      cell(num(s.profit_factor), clsPF(s.profit_factor));
+      cell(wiR(s.avg_r), cls(s.avg_r));
+    }
+    const act = wiEl('td');
+    if(s.keep != null){
+      const label = wiEl('label', 'wi-keep');
+      const box = document.createElement('input');
+      box.type = 'checkbox';
+      box.checked = !!s.keep;
+      box.onchange = () => wiKeep(s.id, box.checked, box);
+      label.appendChild(box);
+      label.appendChild(wiEl('span', null, ' Keep my hand closes'));
+      act.appendChild(label);
+      tr._keep = box;
+    }
+    if(!s.ready){
+      const edit = wiEl('button', 'wi-btn', 'Edit');
+      edit.onclick = () => wiOpenScenario(s.id);
+      const del = wiEl('button', 'wi-btn', 'Delete');
+      del.onclick = () => wiDelete(s.id);
+      act.appendChild(edit);
+      act.appendChild(del);
+      tr._edit = edit;
+      tr._delete = del;
+    }
+    tr.appendChild(act);
+    tbody.appendChild(tr);
+    wiRows[s.id] = tr;
+  });
+  const own = whatif.scenarios.filter(s => !s.ready).length;
+  document.getElementById('wi-add').style.display = own >= (whatif.own_max || 8) ? 'none' : '';
+}
+
+// Their balance curves on one chart
+function renderWiChart(){
+  const sets = whatif.scenarios.filter(s => s.curve && s.curve.length).map(s => ({
+    label: s.name,
+    data: s.curve.map(p => ({x: p[0], y: p[1]})),
+    borderColor: wiColor(s.id),
+    borderWidth: s.id === 'traded' ? 2 : 1.5,
+    pointRadius: 0,
+    fill: false,
+    tension: 0.1,
+    parsing: false,
+  }));
+  const canvas = document.getElementById('wi-chart');
+  if(wiChart) wiChart.destroy();
+  wiChart = new Chart(canvas.getContext('2d'), {
+    type: 'line',
+    data: {datasets: sets},
+    options: {
+      responsive: true, maintainAspectRatio: false, animation: false,
+      interaction: {mode: 'nearest', axis: 'x', intersect: false},
+      plugins: {legend: {display: true, labels: {color: '#8b949e', font: {size: 10}, boxWidth: 10}}},
+      scales: {
+        x: {type: 'linear',
+            ticks: {color: '#656d76', font: {size: 10}, maxTicksLimit: 8,
+                    callback: v => new Date(v).toLocaleDateString('en-US', {month: 'short', day: 'numeric'})},
+            grid: {color: 'rgba(48,54,61,0.6)'}},
+        y: {ticks: {color: '#656d76', font: {size: 10, family: "'Courier New', monospace"},
+                    callback: v => '$' + FMT.format(v)},
+            grid: {color: 'rgba(48,54,61,0.6)'}},
+      },
+    },
+  });
+}
+
+// A row per trade: its plan (edited here for the what-if only) and its R in each scenario
+function renderWiTrades(){
+  const head = document.getElementById('wi-trades-head');
+  const body = document.getElementById('wi-trades-body');
+  head.innerHTML = '';
+  body.innerHTML = '';
+  Object.keys(wiInputs).forEach(k => delete wiInputs[k]);
+  const htr = wiEl('tr');
+  ['#', 'Time', 'Side', 'Lots', 'Entry', 'S/L', 'TP1', 'TP2', 'TP3']
+    .forEach(h => htr.appendChild(wiEl('th', null, h)));
+  whatif.scenarios.forEach(s => htr.appendChild(wiEl('th', 'r', s.name)));
+  head.appendChild(htr);
+  if(!whatif.trades.length){
+    const tr = wiEl('tr');
+    const td = wiEl('td', null, "No trade by the replay's time yet.");
+    td.colSpan = 9 + whatif.scenarios.length;
+    tr.appendChild(td);
+    body.appendChild(tr);
+    return;
+  }
+  whatif.trades.forEach(trade => {
+    const tr = wiEl('tr');
+    const first = wiEl('td', null, '#' + trade.ticket);
+    if(trade.edited){
+      first.appendChild(wiEl('span', 'wi-tag', 'edited'));
+      if(wiCanEdit){
+        const reset = wiEl('button', 'wi-btn', 'Reset');
+        reset.onclick = () => wiReset(trade.ticket);
+        first.appendChild(reset);
+        tr._reset = reset;
+      }
+    }
+    tr.appendChild(first);
+    tr.appendChild(wiEl('td', null, DATE_FMT(trade.time)));
+    tr.appendChild(wiEl('td', trade.side === 'buy' ? 'pos' : 'neg', trade.side));
+    tr.appendChild(wiEl('td', 'r', String(trade.lots)));
+    tr.appendChild(wiEl('td', 'r', wiPrice(trade.entry)));
+    [['sl', trade.stop_loss], ['tp1', trade.targets[0]], ['tp2', trade.targets[1]],
+     ['tp3', trade.targets[2]]].forEach(([field, value]) => {
+      const td = wiEl('td');
+      if(wiCanEdit){
+        const input = document.createElement('input');
+        input.className = 'wi-in' + (trade.edited ? ' edited' : '');
+        input.type = 'number';
+        input.step = 'any';
+        input.value = wiPrice(value);
+        input.onchange = () => wiPlan(trade.ticket);
+        wiInputs[`${trade.ticket}:${field}`] = input;
+        td.appendChild(input);
+      } else {
+        td.textContent = value == null ? '—' : wiPrice(value);
+      }
+      tr.appendChild(td);
+    });
+    whatif.scenarios.forEach(s => {
+      const c = trade.cells[s.id];
+      const kind = c == null ? '' : c.open ? 'wi-open' : cls(c.r);
+      const td = wiEl('td', 'r ' + kind, c == null ? '…' : wiR(c.r) + (c.open ? ' open' : ''));
+      if(c != null) td.title = money(c.net);
+      tr.appendChild(td);
+    });
+    body.appendChild(tr);
+  });
+}
+
+// A trade's plan, as its four fields say now (an empty field: none)
+function wiPlan(ticket){
+  if(!wiAllowed()){ renderWhatIf(); return; }
+  const read = field => {
+    const v = String((wiInputs[`${ticket}:${field}`] || {}).value || '').trim();
+    return v === '' ? null : Number(v);
+  };
+  const stop = read('sl');
+  const targets = ['tp1', 'tp2', 'tp3'].map(read).filter(v => v != null);
+  if([stop, ...targets].some(v => v != null && !Number.isFinite(v))){
+    wiStatus(`#${ticket}: a price is a number.`, true);
+    return;
+  }
+  wiStatus(`#${ticket}: working it out…`);
+  wiSend({type: 'whatif_plan', ticket, stop_loss: stop, targets}, msg => {
+    if(msg.type === 'refused'){ wiStatus(`#${ticket}: ${msg.text}`, true); renderWhatIf(); }
+  });
+}
+function wiReset(ticket){
+  if(!wiAllowed()) return;
+  wiSend({type: 'whatif_reset', ticket}, msg => {
+    if(msg.type === 'refused') wiStatus(msg.text, true);
+  });
+}
+function wiKeep(sid, on, box){
+  if(!wiAllowed()){ box.checked = !on; return; }
+  wiSend({type: 'whatif_keep', scenario_id: sid, on}, msg => {
+    if(msg.type === 'refused'){ box.checked = !on; wiStatus(msg.text, true); }
+  });
+}
+function wiDelete(sid){
+  if(!wiAllowed()) return;
+  const s = whatif.scenarios.find(x => x.id === sid);
+  if(!s || !confirm(`Delete «${s.name}»?`)) return;
+  wiSend({type: 'whatif_delete', scenario_id: sid}, msg => {
+    if(msg.type === 'refused') wiStatus(msg.text, true);
+  });
+}
+
+// ── A scenario of one's own: its name, 1 to 3 exits, the stop after each ──
+function wiField(label, input){
+  const row = wiEl('div', 'wi-row');
+  row.appendChild(wiEl('label', null, label));
+  row.appendChild(input);
+  return row;
+}
+function wiSelect(options, value){
+  const sel = document.createElement('select');
+  options.forEach(([v, text]) => {
+    const o = document.createElement('option');
+    o.value = v;
+    o.textContent = text;
+    sel.appendChild(o);
+  });
+  sel.value = value;
+  return sel;
+}
+function wiNumber(value, step){
+  const input = document.createElement('input');
+  input.type = 'number';
+  input.step = step;
+  input.value = value == null ? '' : String(value);
+  return input;
+}
+function wiOpenScenario(sid){
+  if(!wiAllowed() || !whatif) return;
+  const s = sid ? whatif.scenarios.find(x => x.id === sid) : null;
+  const exits = s ? s.exits : [['tp1', 0.5, 'entry'], ['tp2', 1, null]];
+  const box = document.getElementById('wi-dlg');
+  box.innerHTML = '';
+  Object.keys(wiDlg).forEach(k => delete wiDlg[k]);
+  wiDlg.sid = sid;
+  box.appendChild(wiEl('h3', null, s ? `Change «${s.name}»` : 'A scenario of your own'));
+  const name = document.createElement('input');
+  name.id = 'wi-dlg-name';
+  name.maxLength = 40;
+  name.value = s ? s.name : '';
+  wiDlg.name = name;
+  box.appendChild(wiField('Name', name));
+  const count = wiSelect([['1', '1 exit'], ['2', '2 exits'], ['3', '3 exits']], String(exits.length));
+  count.onchange = wiShowExits;
+  wiDlg.count = count;
+  box.appendChild(wiField('Exits', count));
+  wiDlg.exits = [];
+  for(let i = 0; i < 3; i++){
+    const given = exits[i] || ['tp' + (i + 1), 0.5, null];
+    const row = wiEl('div', 'wi-row');
+    row.appendChild(wiEl('label', null, `Exit ${i + 1}`));
+    const isR = typeof given[0] === 'number';
+    const at = wiSelect([['tp1', 'TP1'], ['tp2', 'TP2'], ['tp3', 'TP3'], ['r', 'R']],
+                        isR ? 'r' : String(given[0]));
+    const r = wiNumber(isR ? given[0] : 2, '0.1');
+    at.onchange = wiShowExits;
+    const share = wiNumber(Math.round((given[1] || 0.5) * 1000) / 10, '1');
+    const shareText = wiEl('span', null, '% of the lots,');
+    const rest = wiEl('span', null, 'the rest');
+    const stopText = wiEl('span', null, 'then the stop');
+    const stops = [['', 'stays'], ['entry', 'to the entry']];
+    if(i === 1) stops.push(['previous', 'to exit 1']);
+    if(i === 2) stops.push(['previous', 'to exit 2']);
+    const stop = wiSelect(stops, given[2] || '');
+    [at, r, share, shareText, rest, stopText, stop].forEach(el => row.appendChild(el));
+    box.appendChild(row);
+    wiDlg.exits.push({row, at, r, share, shareText, rest, stopText, stop});
+  }
+  const keep = document.createElement('input');
+  keep.type = 'checkbox';
+  keep.checked = !!(s && s.keep);
+  wiDlg.keep = keep;
+  box.appendChild(wiField('Keep my hand closes', keep));
+  const err = wiEl('div');
+  err.id = 'wi-dlg-err';
+  box.appendChild(err);
+  const btns = wiEl('div', 'wi-dlg-btns');
+  const cancel = wiEl('button', 'wi-btn', 'Cancel');
+  cancel.onclick = wiCloseScenario;
+  const save = wiEl('button', 'wi-btn', 'Save');
+  save.onclick = wiSaveScenario;
+  wiDlg.save = save;
+  btns.appendChild(cancel);
+  btns.appendChild(save);
+  box.appendChild(btns);
+  wiShowExits();
+  document.getElementById('wi-veil').classList.add('open');
+}
+// The exits shown: as many as chosen; the last one closes the rest, no stop after it
+function wiShowExits(){
+  const n = Number(wiDlg.count.value) || 1;
+  wiDlg.exits.forEach((e, i) => {
+    const last = i === n - 1;
+    e.row.style.display = i < n ? '' : 'none';
+    e.r.style.display = e.at.value === 'r' ? '' : 'none';
+    e.share.style.display = last ? 'none' : '';
+    e.shareText.style.display = last ? 'none' : '';
+    e.rest.style.display = last ? '' : 'none';
+    e.stopText.style.display = last ? 'none' : '';
+    e.stop.style.display = last ? 'none' : '';
+  });
+}
+function wiSaveScenario(){
+  const err = text => { document.getElementById('wi-dlg-err').textContent = text; };
+  const n = Number(wiDlg.count.value) || 1;
+  const exits = [];
+  for(let i = 0; i < n; i++){
+    const e = wiDlg.exits[i];
+    let at = e.at.value;
+    if(at === 'r'){
+      at = Number(String(e.r.value).trim());
+      if(!Number.isFinite(at) || at < 0.1 || at > 20) return err('R must be from 0.1 to 20.');
+    }
+    if(i === n - 1){ exits.push([at, 1, null]); break; }
+    // a percent as a part of the lots, rounded: 33.3 % is 0.333 (not 0.33299999…)
+    const share = Math.round(Number(String(e.share.value).trim()) * 1e4) / 1e6;
+    if(!(share > 0 && share < 1)) return err(`Exit ${i + 1}: its share is from 1 to 99 %.`);
+    exits.push([at, share, e.stop.value || null]);
+  }
+  err('');
+  wiSend({type: 'whatif_scenario', scenario_id: wiDlg.sid || null,
+          scenario: {name: wiDlg.name.value, exits, keep: wiDlg.keep.checked}}, msg => {
+    if(msg.type === 'refused') err(msg.text);
+    else wiCloseScenario();
+  });
+}
+function wiCloseScenario(){ document.getElementById('wi-veil').classList.remove('open'); }
+document.addEventListener('keydown', e => { if(e.key === 'Escape') wiCloseScenario(); });
 
 // ═══════════════════════════════════════════════════════════════
 //  Boot
