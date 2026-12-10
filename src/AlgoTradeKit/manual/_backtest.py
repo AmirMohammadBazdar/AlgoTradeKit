@@ -62,6 +62,7 @@ from ._server import (
 )
 from ._session import TICKS_CANDLES, TICKS_VENUE, ManualSession, journal_state
 from ._symbols import PREFERRED_MAX, SymbolBook
+from ._whatif import WhatIfWorker
 
 log = logging.getLogger("algotradekit.manual")
 
@@ -261,6 +262,20 @@ class ManualBacktest:
         with self._lock:
             backtest = self._open.get(bid)
         return backtest.replay.page_message if backtest is not None else None
+
+    def _report_opened(self, bid: str) -> None:
+        """A report page connected: its «What if» section is worked out (Part 9)."""
+        with self._lock:
+            backtest = self._open.get(bid)
+        if backtest is not None:
+            backtest.whatif.request()
+
+    def _report_message(self, bid: str, message: dict, reply: Callable[[dict], None]) -> None:
+        """The report page's what-if requests go to the backtest's what-if thread."""
+        with self._lock:
+            backtest = self._open.get(bid)
+        if backtest is not None and isinstance(message, dict):
+            backtest.whatif.post("message", message, reply)
 
     def _layout(self, bid: str) -> dict | None:
         with self._lock:
@@ -647,6 +662,10 @@ class ManualBacktest:
         session._listen(backtest.changed)
         backtest.push_report()
         replay.start()
+        backtest.whatif.start()
+        replay.post("whatif_options")  # the bar's selector, now the what-if is there
+        if session._whatif.shown is not None:  # the charts show a scenario (Part 9)
+            backtest.whatif.request()
         if self.strategy is not None and session.settings.get("strategy_on_charts"):
             replay.post("strategy_setting", True)  # the walk, beside the replay (Part 8)
         if session.mismatches:
@@ -839,6 +858,7 @@ class ManualBacktest:
             backtest.push_report()
         except Exception as exc:
             log.warning("manual backtest %s: the report: %s", backtest.name, exc)
+        backtest.whatif.request()
         self._send_list()
 
     def _set_strategy(self, name: str, on: bool) -> None:
@@ -930,6 +950,18 @@ class _Open:
         self._timer: threading.Timer | None = None
         self._timer_lock = threading.Lock()
         self._stopped = False
+        # The what-if (Part 9): its report page's section, and the scenario its
+        # charts show; it works while a report page is open or a scenario is shown
+        server = owner._server
+        channel = report_channel(bid)
+        self.whatif = WhatIfWorker(
+            session,
+            send=lambda message: server.send(channel, message),
+            show=lambda payload: replay.post("whatif", payload),
+            wanted=lambda: server.has_pages(channel),
+            changed=lambda: replay.post("whatif_options"),
+        )
+        replay.whatif = self.whatif
 
     @property
     def name(self) -> str:
@@ -961,6 +993,7 @@ class _Open:
             self.push_report()
         except Exception as exc:
             log.warning("manual backtest %s: the report: %s", self.name, exc)
+        self.whatif.request()
         self.owner._send_list()
 
     def stop(self) -> None:
@@ -970,6 +1003,7 @@ class _Open:
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer = None
+        self.whatif.stop()
         self.replay.stop()
         self.session.save()
 
