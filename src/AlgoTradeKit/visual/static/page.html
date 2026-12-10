@@ -126,10 +126,14 @@ body.light #mb-goto-at{color-scheme:light}
 #mb-pause-label{font-size:10px;color:var(--text2);display:flex;align-items:center;gap:4px;
                 cursor:pointer;white-space:nowrap}
 #mb-status{font-size:11px;color:var(--accent);white-space:nowrap}
+#mb-whatif-label{font-size:10px;color:var(--text2);display:none;align-items:center;gap:4px;
+                 white-space:nowrap}
+#mb-whatif-label.on{display:flex}
 #mb-strategy{font-size:11px;color:var(--muted,#8b949e);white-space:nowrap;overflow:hidden;
              text-overflow:ellipsis;max-width:46vw}
 #mb-strategy.failed{color:#ef5350}
 body.looker #mbar button,body.looker #mbar select,body.looker #mb-pause-label,
+body.looker #mb-whatif-label,
 body.looker #add-chart,body.looker .cell-x{opacity:.45}
 .cell-x{display:none;position:absolute;top:2px;right:4px;z-index:6;width:18px;height:18px;
         padding:0;border:1px solid var(--border);border-radius:4px;background:var(--bg2);
@@ -266,6 +270,11 @@ body.looker .tb-act button{opacity:.45}
   <label id="mb-pause-label" title="Stop when an order fills or a position closes">
     <input type="checkbox" id="mb-pause" onchange="manualPauseSwitch(this.checked)"/>
     Pause on fills and closes
+  </label>
+  <label id="mb-whatif-label"
+         title="A scenario of the report's What if on every chart, instead of your trades' lines">
+    What if
+    <select id="mb-whatif" onchange="manualWhatIf(this.value)"></select>
   </label>
   <span id="mb-status"></span>
   <span id="mb-strategy"></span>
@@ -1268,6 +1277,11 @@ function manualRender(){
   const status = document.getElementById('mb-status');
   if(status) status.textContent = mnote && Date.now() < mnote.until ? mnote.text
                                                                    : (st && st.status) || '';
+  // v1.4.0 Part 9: the what-if's selector — a scenario's trades on every chart
+  const wi = st && st.whatif;
+  const wiLabel = document.getElementById('mb-whatif-label');
+  if(wiLabel) wiLabel.classList.toggle('on', !!wi);
+  if(wi) fillSelect('mb-whatif', [['', 'off'], ...wi.options], wi.shown || '');
   // v1.4.0 Part 8: the strategy's walk — walking, or where it stopped
   const strat = document.getElementById('mb-strategy');
   if(strat){
@@ -1295,6 +1309,11 @@ function manualSize(value){
 }
 function manualPauseSwitch(on){
   if(manualAllowed()) manualSend({type: 'pause_switch', on: !!on});
+  else manualRender();
+}
+// v1.4.0 Part 9: one scenario's trades on every chart («off»: your own lines)
+function manualWhatIf(value){
+  if(manualAllowed()) manualSend({type: 'whatif_show', scenario: value || null});
   else manualRender();
 }
 
