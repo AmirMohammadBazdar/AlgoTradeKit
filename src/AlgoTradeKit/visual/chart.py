@@ -34,6 +34,7 @@ Quick start
 
 from __future__ import annotations
 
+import bisect
 import copy
 import json
 import math
@@ -1521,6 +1522,13 @@ class Chart:
         *bar* can be a ``dict``, a ``Bar`` dataclass, or a pandas ``Series``.
         The ``time`` field must be in Unix seconds.
 
+        A bar goes to its place by its time (v1.4.0), here and on the page.  A
+        newer bar is appended, and a bar with the time of one on the chart
+        replaces it.  An older bar the chart does not have yet goes between its
+        neighbours: a feed's backfill, sent after the candle forming now.  While
+        the rolling window (``candle_count_limit``) is full, a bar older than its
+        first is dropped, because the window would trim it at once.
+
         For AlgoTradeKit exchange data (milliseconds), use ``stream_from_atk()``
         instead.
         """
@@ -1539,8 +1547,17 @@ class Chart:
         if self._display_tf is not None:
             bar = self._fold_source_bar(bar)
 
-        if self.chart_type == "heikinashi" and self._bars:
-            prev     = self._bars[-1]
+        # v1.4.0: the bar's place by its time, and whether a bar has that time
+        bars = self._bars
+        at, same = self._bar_place(bar["time"])
+        limit = self._candle_count_limit
+        if at == 0 and not same and bars and limit and len(bars) >= limit:
+            return self  # older than a full window's first bar
+
+        if self.chart_type == "heikinashi" and at > 0:
+            # The candle before it in time (v1.4.0).  On an update of the newest
+            # candle, that is the one before it, not its own earlier version.
+            prev     = bars[at - 1]
             ha_close = (bar["open"] + bar["high"] + bar["low"] + bar["close"]) / 4
             ha_open  = (prev["open"] + prev["close"]) / 2
             bar = {
@@ -1552,11 +1569,11 @@ class Chart:
                 "volume": bar["volume"],
             }
 
-        # Update in-memory list (update current bar or append new one)
-        if self._bars and self._bars[-1]["time"] == bar["time"]:
-            self._bars[-1] = bar
+        # The in-memory list, changed in place: the server's cached init holds it
+        if same:
+            bars[at] = bar
         else:
-            self._bars.append(bar)
+            bars.insert(at, bar)
 
         if self._shown:
             self._server.send({"type": "stream", "bar": bar})
@@ -1568,6 +1585,18 @@ class Chart:
             self._refresh_init_cache()
 
         return self
+
+    def _bar_place(self, when) -> tuple[int, bool]:
+        """Where a bar opening at *when* goes in ``_bars`` (v1.4.0), and whether a
+        bar already has that time.  The newest bar's time and a newer one are found
+        without a search: that is every bar of a feed in order."""
+        bars = self._bars
+        if not bars or bars[-1]["time"] < when:
+            return len(bars), False
+        if bars[-1]["time"] == when:
+            return len(bars) - 1, True
+        at = bisect.bisect_left(bars, when, key=lambda b: b["time"])
+        return at, bars[at]["time"] == when
 
     def _learn_clock(self, opening: int) -> None:
         """The feed's clock (v1.3.0), from a streamed candle opening at *opening*
@@ -1662,18 +1691,32 @@ class Chart:
         }
 
         src = self._source_df
-        if not src.empty and int(src.iloc[-1]["timestamp"]) == ts_ms:
+        newest = None if src.empty else int(src.iloc[-1]["timestamp"])
+        if newest == ts_ms:
             for key, val in row.items():                 # same candle, revised
                 src.iloc[-1, src.columns.get_loc(key)] = val
-        else:
+        elif newest is None or newest < ts_ms:
             self._source_df = pd.concat(
                 [src, pd.DataFrame([row])], ignore_index=True
             ) if not src.empty else pd.DataFrame([row])
-            src = self._source_df
+        else:
+            # v1.4.0: a late source candle goes to its place, or over the one
+            # with its time
+            same = src.index[src["timestamp"] == ts_ms]
+            if len(same):
+                for key, val in row.items():
+                    src.loc[same[-1], key] = val
+            else:
+                self._source_df = pd.concat(
+                    [src, pd.DataFrame([row])], ignore_index=True
+                ).sort_values("timestamp", kind="stable", ignore_index=True)
+        src = self._source_df
 
-        # Aggregate every source row inside this display bucket
+        # Aggregate the source rows of this display bucket.  Only its own: a late
+        # candle's bucket has newer rows after it (v1.4.0)
         bucket_ms = (ts_ms // tf_ms) * tf_ms
-        window    = src[src["timestamp"] >= bucket_ms]
+        stamps    = src["timestamp"]
+        window    = src[(stamps >= bucket_ms) & (stamps < bucket_ms + tf_ms)]
         return {
             "time":   bucket_ms // 1000,
             "open":   float(window.iloc[0]["open"]),
