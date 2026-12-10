@@ -41,11 +41,12 @@ every browser on it:
 Under the charts you trade, as on MetaTrader:
 
 * the order ticket: Buy or Sell; Market, Limit or Stop; a stop and up to three targets,
-  each typed as a price, in points or (a target) in R, with the share each closes;
-  «after TP1: stop to entry», «after TP2: stop to TP1»; an expiry; the size in lots, %
-  of the balance at risk, money at risk or position value, with ½ and ×2.  Before you
-  place it, it shows the lots, the money at risk, the margin and each target's R — the
-  engine's own numbers;
+  each typed as a price, in points or (a target) in R, with the share each closes — a
+  market order's points and R count from where it fills, the next tick, a pending
+  order's from its own price; «after TP1: stop to entry», «after TP2: stop to TP1»; an
+  expiry; the size in lots, % of the balance at risk, money at risk or position value,
+  with ½ and ×2.  Before you place it, it shows the lots, the money at risk, the margin
+  and each target's R — the engine's own numbers;
 * «Place by lines»: a click on a chart puts the entry there, the stop one ATR(14) of
   that chart away and the target at 2R; drag them (the kind follows the side of the
   price: under a buy's ask a limit, over it a stop), Enter places, Esc takes them away;
