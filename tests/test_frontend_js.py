@@ -2523,8 +2523,10 @@ out.inks = ['#cca300', '#ffff00', '#d4a017', '#3fb950', '#1f6feb', '#f85149', '#
 
 
 def test_the_chart_keeps_room_after_its_last_candle():
+    # 10 empty candles from v1.4.0 (the user, 2026-12-10: «you shgould open the chgart
+    # with 10 candle space by default in everywhare»); 8 before
     result = _run(CHART_HTML, "out.room = [ev('tOpts')().timeScale.rightOffset];")
-    assert result["room"] == [8]
+    assert result["room"] == [10]
 
 
 def test_in_a_replay_your_drawings_stay_and_an_open_trade_shows_its_planned_rr():
@@ -5652,3 +5654,193 @@ out.looker = [sent(), text('mb-status')];
     ]
     assert result["shown"] == "u1"
     assert result["looker"] == [[], "This page only looks: open it with its key."]
+
+
+# ---------------------------------------------------------------------------
+# index.html — a late candle goes to its place (v1.4.0).  The worked example of
+# v140/QUESTIONS-STREAM.md: a 1m chart seeded 09:00 … 09:11, the candle forming
+# at 09:18 first, then a backfill of 09:12 … 09:17.
+# ---------------------------------------------------------------------------
+
+_LATE_SETUP = """
+const T0 = 1796893200;                                 // 2026-12-10 09:00 UTC
+const bar = (m, extra) => Object.assign({time: T0 + 60 * m, open: 100 + m, high: 101 + m,
+                                         low: 99 + m, close: 100.5 + m, volume: 1}, extra || {});
+const seed = [];
+for (let m = 0; m < 12; m++) seed.push(bar(m));
+ev('ws = {readyState: 1, send: m => globalThis.__sent.push(JSON.parse(m))}');
+ctx.__init = Object.assign({type: 'init', title: 'US30', bars: seed, drawings: [],
+                            indicators: []}, globalThis.__initExtra || {});
+ev('handleMsg(globalThis.__init)');
+const hhmm = t => new Date(t * 1000).toISOString().slice(11, 16);
+const times = list => list.map(b => hhmm(b.time));
+const stream = b => ev('streamBar')(b);
+const scale = () => ev('mainChart').timeScale();
+const calls = name => ev(name)._calls.length;
+"""
+
+
+def test_a_late_candle_goes_to_its_place_on_the_page():
+    result = _run(
+        CHART_HTML,
+        _LATE_SETUP + """
+stream(bar(18, {high: 130}));
+const updates = calls('mainSeries.update'), drawn = calls('mainSeries.setData');
+for (let m = 12; m < 18; m++) stream(bar(m));
+out.times    = times(ev('allBars')).slice(-9);
+out.count    = ev('allBars').length;
+out.updates  = calls('mainSeries.update') - updates;
+out.redrawn  = calls('mainSeries.setData') - drawn;
+out.drawn    = times(ev('mainSeries.setData._last')).slice(-9);
+out.volume   = times(ev('volumeSeries.setData._last')).slice(-9);
+out.barcnt   = ev('document.getElementById("barcnt").textContent');
+""",
+    )
+    want = ["09:10", "09:11", "09:12", "09:13", "09:14", "09:15", "09:16", "09:17", "09:18"]
+    assert result["topLevelError"] is None
+    assert result["times"] == want
+    assert result["count"] == 19
+    assert result["updates"] == 0  # update() draws only the newest
+    assert result["redrawn"] == 6  # each late candle: the list again
+    assert result["drawn"] == want
+    assert result["volume"] == want
+    assert result["barcnt"] == "19 bars"
+
+
+def test_a_late_candle_keeps_the_candles_at_the_views_right_edge():
+    result = _run(
+        CHART_HTML,
+        _LATE_SETUP + """
+stream(bar(18));
+scale().setVisibleLogicalRange({from: 4, to: 14});    // the newest in view
+stream(bar(12));                                      // goes in at 12: inside the view
+out.liveEdge = scale().getVisibleLogicalRange();
+scale().setVisibleLogicalRange({from: 0, to: 6});     // scrolled back
+stream(bar(13));                                      // goes in at 13: after the view
+out.scrolledBack = scale().getVisibleLogicalRange();
+stream(bar(12, {close: 113.75}));                     // a time on the chart: replaced
+out.replaced = scale().getVisibleLogicalRange();
+""",
+    )
+    assert result["topLevelError"] is None
+    assert result["liveEdge"] == {"from": 5, "to": 15}
+    assert result["scrolledBack"] == {"from": 0, "to": 6}
+    assert result["replaced"] == {"from": 0, "to": 6}
+
+
+def test_a_late_candle_with_a_time_on_the_page_replaces_it():
+    result = _run(
+        CHART_HTML,
+        _LATE_SETUP + """
+stream(bar(12)); stream(bar(13));
+stream(bar(12, {close: 113.75}));
+out.times = times(ev('allBars')).slice(-3);
+out.close = ev('allBars')[12].close;
+out.count = ev('allBars').length;
+""",
+    )
+    assert result["topLevelError"] is None
+    assert result["times"] == ["09:11", "09:12", "09:13"]
+    assert result["close"] == 113.75
+    assert result["count"] == 14
+
+
+def test_older_than_a_full_windows_first_is_dropped_on_the_page():
+    result = _run(
+        CHART_HTML,
+        "globalThis.__initExtra = {candleCountLimit: 12};\n" + _LATE_SETUP + """
+stream(bar(12));                                      // the window: 09:01 … 09:12
+const kept = times(ev('allBars')), drawn = calls('mainSeries.setData');
+stream(bar(-1));                                      // 08:59
+out.same   = JSON.stringify(times(ev('allBars'))) === JSON.stringify(kept);
+out.drawn  = calls('mainSeries.setData') - drawn;
+out.first  = times(ev('allBars'))[0];
+""",
+    )
+    assert result["topLevelError"] is None
+    assert result["same"] is True
+    assert result["drawn"] == 0
+    assert result["first"] == "09:01"
+
+
+def test_a_late_candle_while_replaying_is_kept_in_place_not_drawn():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_SETUP + """
+ev('allBars.splice(7, 1)');                           // a hole where the feed was late
+const late = ctx.__bars[7];
+const calls = name => ev(name)._calls.length;
+ev('replayToggle()');
+ev('handleMsg({type: "replay_data", stepSeconds: 60, sourceBars: globalThis.__src})');
+ev('replayPick(globalThis.__bars[3].time)');
+const drawn = calls('mainSeries.setData'), updates = calls('mainSeries.update');
+ev('streamBar')(late);
+out.drawnDuring   = calls('mainSeries.setData') - drawn;
+out.updatesDuring = calls('mainSeries.update') - updates;
+out.inPlace = ev('allBars').map(b => b.time).indexOf(late.time);
+ev('replayExit()');
+const exitShown = ev('mainSeries.setData._last').map(b => b.time);
+out.afterExit = JSON.stringify(exitShown) === JSON.stringify(ctx.__bars.map(b => b.time));
+""",
+    )
+    assert result["topLevelError"] is None
+    assert result["drawnDuring"] == 0
+    assert result["updatesDuring"] == 0
+    assert result["inPlace"] == 7
+    assert result["afterExit"] is True
+
+
+def test_a_whole_chart_out_of_order_is_put_in_order():
+    result = _run(
+        CHART_HTML,
+        """
+ctx.__warns = [];
+ctx.console = Object.assign({}, console, {warn: (...a) => ctx.__warns.push(a.join(' '))});
+const T0 = 1796893200;
+const bar = (m, extra) => Object.assign({time: T0 + 60 * m, open: 1, high: 2, low: 0.5,
+                                         close: 1.5, volume: 1}, extra || {});
+ev('handleMsg')({type: 'init', title: 'US30', drawings: [], indicators: [],
+                 bars: [bar(0), bar(1), bar(3), bar(2), bar(3, {close: 1.9})]});
+out.times  = ev('allBars').map(b => b.time - T0);
+out.closeOfThree = ev('allBars')[3].close;
+out.drawn  = ev('mainSeries.setData._last').map(b => b.time - T0);
+out.warns  = ctx.__warns;
+""",
+    )
+    assert result["topLevelError"] is None
+    assert result["times"] == [0, 60, 120, 180]
+    assert result["closeOfThree"] == 1.9  # the later of one time stays
+    assert result["drawn"] == [0, 60, 120, 180]
+    assert len(result["warns"]) == 1
+    assert "1796893320" in result["warns"][0]  # the first out of order: 09:02
+
+
+def test_a_full_window_keeps_the_candles_in_view_and_the_room_after_the_newest():
+    """v1.4.0 (the user, 2026-12-10: «in each new candle that space gone»). The trim
+    restored the time range, which put the newest candle against the price axis on
+    every new candle; it now moves the view down by the candles it cut."""
+    result = _run(
+        CHART_HTML,
+        "globalThis.__initExtra = {candleCountLimit: 12};\n" + _LATE_SETUP + """
+const ts = scale();
+const ranges = [];
+ts.setVisibleRange = r => ranges.push(r);
+ev('allBars').push(bar(12));                  // a new candle, as update() left it ...
+ts.setVisibleLogicalRange({from: 6, to: 22});  // ... and the library moved the view by one
+ev('enforceCandleLimit()');
+out.view   = ts.getVisibleLogicalRange();
+out.room   = out.view.to - (ev('allBars').length - 1);
+out.first  = times(ev('allBars'))[0];
+out.ranges = ranges.length;
+ev('allBars').push(bar(13), bar(14));         // two at once (a manual backtest's message)
+ts.setVisibleLogicalRange({from: 7, to: 23});
+ev('enforceCandleLimit()');
+out.view2 = ts.getVisibleLogicalRange();
+""",
+    )
+    assert result["topLevelError"] is None
+    assert result["view"] == {"from": 5, "to": 21}  # the same candles, 10 empty after
+    assert result["room"] == 10
+    assert result["first"] == "09:01"
+    assert result["ranges"] == 0
+    assert result["view2"] == {"from": 5, "to": 21}
