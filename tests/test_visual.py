@@ -377,6 +377,136 @@ class TestStream:
         assert c._bars[-1]["time"] == ANCHOR_S + 99 * ONE_DAY_S
 
 
+# ---------------------------------------------------------------------------
+# A late bar goes to its place (v1.4.0).  The worked example of
+# v140/QUESTIONS-STREAM.md: a 1m chart seeded 09:00 … 09:11, a stream whose
+# first candle is the one forming at 09:18, and a backfill of 09:12 … 09:17.
+# ---------------------------------------------------------------------------
+
+_LS_T0 = 1796893200  # 2026-12-10 09:00 UTC, in seconds
+
+
+def _ls_bar(minute: int, **change) -> dict:
+    """The candle at 09:MM: it opens at 100 + MM, high +1, low -1, close +0.5."""
+    o = 100.0 + minute
+    bar = {
+        "time": _LS_T0 + 60 * minute,
+        "open": o,
+        "high": o + 1,
+        "low": o - 1,
+        "close": o + 0.5,
+        "volume": 1.0,
+    }
+    bar.update(change)
+    return bar
+
+
+def _ls_chart(**kw) -> Chart:
+    c = Chart(**kw)
+    c.set_data(pd.DataFrame([_ls_bar(m) for m in range(12)]))
+    return c
+
+
+def _hhmm(bars) -> list[str]:
+    return [time.strftime("%H:%M", time.gmtime(b["time"])) for b in bars]
+
+
+def _capture(c: Chart) -> list[dict]:
+    sent: list[dict] = []
+    c._shown = True
+    c._server.send = sent.append
+    return sent
+
+
+class TestStreamLateBar:
+
+    def test_the_backfill_after_the_forming_candle_goes_in_order(self):
+        c = _ls_chart()
+        c.stream(_ls_bar(18, high=130.0))  # the forming 09:18 first
+        for m in range(12, 18):  # then 09:12 … 09:17
+            c.stream(_ls_bar(m))
+        assert _hhmm(c._bars[-9:]) == [
+            "09:10",
+            "09:11",
+            "09:12",
+            "09:13",
+            "09:14",
+            "09:15",
+            "09:16",
+            "09:17",
+            "09:18",
+        ]
+        assert len(c._bars) == 19
+
+    def test_a_late_bar_with_a_time_on_the_chart_replaces_it(self):
+        c = _ls_chart()
+        c.stream(_ls_bar(12))
+        c.stream(_ls_bar(13))  # 09:13 began
+        c.stream(_ls_bar(12, close=113.75))  # 09:12's final close, late
+        assert _hhmm(c._bars[-3:]) == ["09:11", "09:12", "09:13"]
+        assert c._bars[-2]["close"] == 113.75
+        assert len(c._bars) == 14
+
+    def test_a_late_bar_goes_to_the_page_as_any_bar_does(self):
+        c = _ls_chart()
+        sent = _capture(c)
+        c.stream(_ls_bar(18))
+        c.stream(_ls_bar(12))
+        assert [m["type"] for m in sent] == ["stream", "stream"]
+        assert sent[1]["bar"]["time"] == _LS_T0 + 12 * 60
+
+    def test_the_list_is_changed_in_place(self):
+        # the server's cached init holds this very list
+        c = _ls_chart()
+        held = c._bars
+        c.stream(_ls_bar(18))
+        c.stream(_ls_bar(12))
+        assert c._bars is held
+
+    def test_older_than_a_full_windows_first_is_dropped_and_not_sent(self):
+        c = _ls_chart(candle_count_limit=12)
+        sent = _capture(c)
+        c.stream(_ls_bar(12))  # the window: 09:01 … 09:12
+        kept = list(c._bars)
+        c.stream(_ls_bar(-1))  # 08:59
+        c.stream(_ls_bar(0))  # 09:00, trimmed already
+        assert c._bars == kept
+        assert [m["bar"]["time"] for m in sent if m["type"] == "stream"] == [_LS_T0 + 720]
+
+    def test_older_than_the_first_goes_first_while_the_window_has_room(self):
+        c = _ls_chart(candle_count_limit=20)
+        c.stream(_ls_bar(-1))
+        assert _hhmm(c._bars[:2]) == ["08:59", "09:00"]
+        assert len(c._bars) == 13
+
+    def test_a_late_bar_in_a_full_window_pushes_out_the_first(self):
+        c = _ls_chart(candle_count_limit=12)
+        c.stream(_ls_bar(13))  # 09:01 … 09:11, 09:13
+        c.stream(_ls_bar(12))  # 09:12 goes in, 09:01 out
+        assert _hhmm(c._bars[:1]) == ["09:02"]
+        assert _hhmm(c._bars[-3:]) == ["09:11", "09:12", "09:13"]
+        assert len(c._bars) == 12
+
+    def test_heikin_ashi_opens_from_the_candle_before_on_every_update(self):
+        # Before v1.4.0 an update took the candle's own earlier version as the one
+        # before it, and the open drifted with every update.
+        c = _ls_chart(chart_type="heikinashi")
+        prev = c._bars[-1]
+        want = (prev["open"] + prev["close"]) / 2
+        for close in (112.5, 112.8, 112.9):
+            c.stream(_ls_bar(12, close=close))
+            assert c._bars[-1]["open"] == pytest.approx(want)
+
+    def test_heikin_ashi_late_candle_opens_from_its_neighbour(self):
+        c = _ls_chart(chart_type="heikinashi")
+        c.stream(_ls_bar(18))
+        c.stream(_ls_bar(12))
+        at = [b["time"] for b in c._bars].index(_LS_T0 + 720)
+        before = c._bars[at - 1]  # 09:11
+        assert c._bars[at]["open"] == pytest.approx((before["open"] + before["close"]) / 2)
+        assert c._bars[at]["close"] == pytest.approx((112 + 113 + 111 + 112.5) / 4)
+
+
 # ===========================================================================
 # Group 6 — stream_from_atk()
 # ===========================================================================
