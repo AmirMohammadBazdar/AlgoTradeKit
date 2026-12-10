@@ -97,6 +97,8 @@ String constants (for SimulateConfig fields)
     EVENT_*              (v1.0.0 — LiveSimulation on_event dict types)
     RULES_METATRADER     RULES_CLASSIC   (v1.4.0 — SimulateConfig.rules)
     ORDER_*  SIDE_*  SIZE_*  (v1.4.0 — hand orders)
+    STOP_TO_ENTRY  STOP_TO_PREVIOUS  (v1.4.0 — a stop's rule after a target:
+                         SimulationStepper.enter, a manual backtest's what-if)
     CLOSE_REASON_HAND    CLOSE_REASON_HAND_PARTIAL   (v1.4.0 — closed by hand)
 """
 
@@ -143,6 +145,8 @@ from ._orders import (
     SIZE_RISK_MONEY,
     SIZE_RISK_PERCENT,
     SIZE_VALUE,
+    STOP_TO_ENTRY,
+    STOP_TO_PREVIOUS,
     OpenPosition,
     Order,
     OrderRefused,
@@ -233,6 +237,8 @@ __all__ = [
     "SIZE_RISK_PERCENT",
     "SIZE_RISK_MONEY",
     "SIZE_VALUE",
+    "STOP_TO_ENTRY",
+    "STOP_TO_PREVIOUS",
     # Report
     "SimulateReport",
     "DrawdownPeriod",
