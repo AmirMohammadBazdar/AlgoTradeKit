@@ -421,7 +421,7 @@ class TestTheModule:
     def test_it_exports_the_session(self):
         import AlgoTradeKit.manual as manual
 
-        assert manual.__all__ == ["ManualBacktest", "ManualSession"]
+        assert manual.__all__ == ["Exit", "ManualBacktest", "ManualSession", "Scenario"]
 
     def test_nothing_imports_manual_and_manual_imports_no_trader_or_notify(self):
         """``manual`` is a top-level user of the library, as ``trader`` is: it imports
