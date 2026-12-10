@@ -142,7 +142,7 @@ body.looker #add-chart,body.looker .cell-x{opacity:.45}
 body.manual .cell-x{display:block}
 /* v1.4.0 Part 7: a manual backtest's toolbox and order ticket, under the charts */
 #tsplit{display:none;height:5px;flex-shrink:0;cursor:row-resize;background:var(--bg2);
-        border-top:1px solid var(--border)}
+        border-top:1px solid var(--border);touch-action:none}   /* a finger drags it too */
 #tdock{display:none;height:300px;flex-shrink:0;overflow:hidden;background:var(--bg)}
 body.manual #tsplit{display:block}
 body.manual #tdock{display:flex}
@@ -170,7 +170,7 @@ body.manual #tdock{display:flex}
 .tb-foot{padding:4px 8px;color:var(--text2);border-top:1px solid var(--border)}
 .tb-line{padding:2px 8px;white-space:nowrap}
 .tb-line b{font-weight:normal;color:var(--text2);margin-right:10px}
-#ticket{width:310px;flex-shrink:0;overflow:auto;padding:6px 8px;border-left:1px solid var(--border);
+#ticket{width:310px;flex-shrink:0;overflow:auto;padding:6px 8px 0;border-left:1px solid var(--border);
         font-size:11px;font-family:'Courier New',monospace;color:var(--text2)}
 .tk-row{display:flex;align-items:center;gap:4px;margin:2px 0}
 .tk-row label{min-width:46px}
@@ -194,6 +194,10 @@ body.light .tk-row input,body.light .tk-row select{color-scheme:light}
           font-family:'Courier New',monospace}
 #tk-place.sell{border-color:#ef535077;background:#ef535022;color:#ef5350}
 #tk-msg{min-height:16px;margin-top:3px}
+/* The ticket's last lines stay in view when the dock is lower than the ticket: its fields
+   scroll above them.  The ticket's bottom padding is theirs, so nothing shows under them */
+#tk-foot{position:sticky;bottom:0;background:var(--bg);border-top:1px solid var(--border);
+         margin-top:4px;padding-bottom:6px}
 body.looker #ticket button,body.looker #ticket input,body.looker #ticket select,
 body.looker .tb-act button{opacity:.45}
 #dlg-veil{display:none;position:fixed;inset:0;z-index:60;background:var(--veil);
@@ -282,7 +286,7 @@ body.looker .tb-act button{opacity:.45}
 
 <div id="page"><div id="empty">loading…</div></div>
 <!-- v1.4.0 Part 7: the toolbox (Trade, History, Journal) and the order ticket -->
-<div id="tsplit" onmousedown="dockDragStart(event)" title="Drag to size"></div>
+<div id="tsplit" onpointerdown="dockDragStart(event)" title="Drag to size"></div>
 <div id="tdock">
   <div id="tbox">
     <div id="tb-tabs">
@@ -359,13 +363,15 @@ body.looker .tb-act button{opacity:.45}
       <button class="tk-btn" id="tk-half" onclick="tkSize(0.5)" title="Half">½</button>
       <button class="tk-btn" id="tk-dbl" onclick="tkSize(2)" title="Double">×2</button>
     </div>
-    <div id="tk-preview"></div>
-    <div class="tk-row">
-      <button class="tk-btn" id="tk-lines" onclick="tkLinesArm()">Place by lines</button>
-      <button class="tk-btn" id="tk-unlines" onclick="tkLinesClear()" style="display:none">✕ lines</button>
+    <div id="tk-foot">
+      <div id="tk-preview"></div>
+      <div class="tk-row">
+        <button class="tk-btn" id="tk-lines" onclick="tkLinesArm()">Place by lines</button>
+        <button class="tk-btn" id="tk-unlines" onclick="tkLinesClear()" style="display:none">✕ lines</button>
+      </div>
+      <button id="tk-place" onclick="tkPlace()">Buy</button>
+      <div id="tk-msg"></div>
     </div>
-    <button id="tk-place" onclick="tkPlace()">Buy</button>
-    <div id="tk-msg"></div>
   </div>
 </div>
 <div id="dlg-veil"><div id="dlg"></div></div>
@@ -1781,20 +1787,29 @@ function dockApply(){
   if(fold) fold.textContent = s.folded ? '▴' : '▾';
 }
 function dockFold(){ const s = dockRead(); s.folded = !s.folded; dockSave(s); dockApply(); }
+// By mouse or finger.  The charts above are frames, and a frame takes the pointer once it
+// crosses into it: the drag stopped there, so the dock could only be made lower.  As the
+// charts' own dividers do (startDrag), the frames let the pointer through while it drags.
 function dockDragStart(e){
   const dock = document.getElementById('tdock');
   if(!dock || !e) return;
   const y0 = e.clientY, h0 = dock.getBoundingClientRect().height;
+  document.querySelectorAll('iframe').forEach(f => f.style.pointerEvents = 'none');
   const move = ev => {
     const s = dockRead();
     s.height = Math.max(90, h0 + (y0 - ev.clientY));
     s.folded = false;
     dockSave(s); dockApply();
   };
-  const up = () => { document.removeEventListener('mousemove', move);
-                     document.removeEventListener('mouseup', up); };
-  document.addEventListener('mousemove', move);
-  document.addEventListener('mouseup', up);
+  const up = () => {
+    document.querySelectorAll('iframe').forEach(f => f.style.pointerEvents = '');
+    document.removeEventListener('pointermove', move);
+    document.removeEventListener('pointerup', up);
+    document.removeEventListener('pointercancel', up);
+  };
+  document.addEventListener('pointermove', move);
+  document.addEventListener('pointerup', up);
+  document.addEventListener('pointercancel', up);
   if(e.preventDefault) e.preventDefault();
 }
 
