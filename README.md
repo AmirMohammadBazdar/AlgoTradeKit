@@ -28,7 +28,7 @@ python examples/08_telegram_commands.py        # /status, /positions, /stop from
 python examples/09_other_backends.py           # Discord, e-mail, a webhook (their own variables)
 python examples/10_chart_edits.py              # edits on the chart reach a paper strategy
 python examples/11_symbols_and_ticks.py        # a venue's symbols, candles by time, ticks
-python examples/12_manual_session.py           # a manual backtest traded by a script, kept in a folder
+python examples/12_manual_session.py           # a manual backtest traded by a script, kept in a folder; its what-if
 python examples/13_manual_backtest.py          # a manual backtest's panel: one address, its charts and report
 ```
 
