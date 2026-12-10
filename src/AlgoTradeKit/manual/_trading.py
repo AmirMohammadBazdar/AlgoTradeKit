@@ -28,6 +28,7 @@ from ..simulate import (
     ORDER_STOP,
     SIDE_BUY,
     SIDE_SELL,
+    FromFill,
     OpenPosition,
     Order,
     OrderRefused,
@@ -67,7 +68,9 @@ _CHANGES = (
 def order_from(data: Any) -> Order:
     """The ticket's order (``{side, kind, price, size: [mode, value], stop_loss,
     targets: [[price, share], …], stop_to_entry_after_tp1, stop_to_tp1_after_tp2,
-    expiry}``, the journal's shape) as an ``Order``; ``OrderRefused`` in words."""
+    expiry}``, the journal's shape) as an ``Order``; ``OrderRefused`` in words.  A
+    market order's stop or target typed in points or R comes as a distance from
+    its fill, ``{"from_fill": 2.0}``, or a target's ``{"r": 2}`` (Q7.6 a)."""
     if not isinstance(data, dict):
         raise OrderRefused("No order was given.")
     side, kind = data.get("side"), data.get("kind")
@@ -92,7 +95,7 @@ def order_from(data: Any) -> Order:
         kind=kind,
         price=price,
         size=sized,
-        stop_loss=_price_or_none(data.get("stop_loss"), "The stop loss"),
+        stop_loss=_level_or_none(data.get("stop_loss"), "The stop loss"),
         targets=targets_from(data.get("targets")),
         stop_to_entry_after_tp1=bool(data.get("stop_to_entry_after_tp1")),
         stop_to_tp1_after_tp2=bool(data.get("stop_to_tp1_after_tp2")),
@@ -112,7 +115,7 @@ def changes_from(data: Any) -> dict[str, Any]:
     if "price" in data:
         out["price"] = _price(data["price"], "The price")
     if "stop_loss" in data:
-        out["stop_loss"] = _price_or_none(data["stop_loss"], "The stop loss")
+        out["stop_loss"] = _level_or_none(data["stop_loss"], "The stop loss")
     if "targets" in data:
         out["targets"] = targets_from(data["targets"])
     for rule in ("stop_to_entry_after_tp1", "stop_to_tp1_after_tp2"):
@@ -135,7 +138,7 @@ def targets_from(data: Any) -> tuple[Target, ...]:
         share = _number(item[1], "A target's share")
         if not 0 < share <= 1:
             raise OrderRefused("A target's share is above 0 % and at most 100 %.")
-        out.append(Target(_price(item[0], "A target"), share))
+        out.append(Target(_level(item[0], "A target"), share))
     return tuple(out)
 
 
@@ -167,8 +170,22 @@ def _price(value: Any, what: str) -> float:
     return price
 
 
-def _price_or_none(value: Any, what: str) -> float | None:
-    return None if value is None else _price(value, what)
+def _level(value: Any, what: str) -> float | FromFill:
+    """A price, or — a market order's — a distance from its fill
+    (``{"from_fill": 2.0}``) or a target's R (``{"r": 2}``)."""
+    if isinstance(value, dict):
+        key = next(iter(value)) if len(value) == 1 else None
+        if key not in ("from_fill", "r"):
+            raise OrderRefused(f"{what}: a price, a distance from the fill, or an R.")
+        number = _number(value[key], what)
+        if number <= 0:
+            raise OrderRefused(f"{what} must be above 0.")
+        return FromFill(number) if key == "from_fill" else FromFill(r=number)
+    return _price(value, what)
+
+
+def _level_or_none(value: Any, what: str) -> float | FromFill | None:
+    return None if value is None else _level(value, what)
 
 
 def _time_or_none(value: Any) -> int | None:
@@ -321,13 +338,13 @@ def _action_text(record: dict, digits: int) -> str | None:
             parts.append(f"price {_px(changes['price'], digits)}")
         if "stop_loss" in changes:
             stop = changes["stop_loss"]
-            parts.append("no S/L" if stop is None else f"S/L {_px(stop, digits)}")
+            parts.append("no S/L" if stop is None else f"S/L {_level_text(stop, digits)}")
         if "targets" in changes:
             targets = changes["targets"] or []
             parts.append(
                 "no target"
                 if not targets
-                else "TP " + ", ".join(_px(price, digits) for price, _share in targets)
+                else "TP " + ", ".join(_level_text(price, digits) for price, _share in targets)
             )
         if "expiry" in changes:
             parts.append("no expiry" if changes["expiry"] is None else "a new expiry")
@@ -353,10 +370,10 @@ def _action_text(record: dict, digits: int) -> str | None:
 def _plan_text(order: dict, digits: int) -> str:
     text = ""
     if order.get("stop_loss") is not None:
-        text += f" · S/L {_px(order['stop_loss'], digits)}"
+        text += f" · S/L {_level_text(order['stop_loss'], digits)}"
     targets = order.get("targets") or []
     for k, (price, share) in enumerate(targets, 1):
-        text += f" · TP{k} {_px(price, digits)}"
+        text += f" · TP{k} {_level_text(price, digits)}"
         if len(targets) > 1 and k < len(targets):
             text += f" ({share * 100:g} %)"
     return text
@@ -369,6 +386,16 @@ def _stamp(value: int) -> str:
 
 def _px(value: Any, digits: int) -> str:
     return f"{float(value):.{digits}f}"
+
+
+def _level_text(value: Any, digits: int) -> str:
+    """A stop or a target as the journal keeps it, in words: its price, «2.00 from
+    the fill», or «2R» (Q7.6 a)."""
+    if isinstance(value, dict) and "from_fill" in value:
+        return f"{_px(value['from_fill'], digits)} from the fill"
+    if isinstance(value, dict) and "r" in value:
+        return f"{float(value['r']):g}R"
+    return _px(value, digits)
 
 
 def _lots(value: Any) -> str:
