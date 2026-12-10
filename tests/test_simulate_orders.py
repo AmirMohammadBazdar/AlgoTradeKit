@@ -29,6 +29,7 @@ from AlgoTradeKit.simulate import (
     ORDER_LIMIT,
     ORDER_MARKET,
     ORDER_STOP,
+    FromFill,
     OpenPosition,
     Order,
     OrderRefused,
@@ -480,6 +481,89 @@ class TestSizing:
 # ---------------------------------------------------------------------------
 
 
+# ---------------------------------------------------------------------------
+# A market order's stop and targets counted from its fill (Q7.6 a, 2026-12-10)
+# ---------------------------------------------------------------------------
+# The check of P7.3: the ticket counted a market buy's «S/L 200 points, TP1 2R» from the
+# ask it showed (3906.59, 8 s of the replay old) and the order filled at the next tick's
+# ask, 3905.16: its stop 0.57 from the fill, TP1 at 9.5R.  Counted from the fill, the
+# position is what the ticket said, wherever the next tick is.
+
+
+class TestFromTheFill:
+    def test_a_market_buys_stop_and_targets_count_from_the_next_ticks_ask(self):
+        stepper = _stepper(3906.29)  # the ask the page showed: 3906.59
+        targets = (Target(FromFill(r=2), 0.5), Target(FromFill(6.0)))
+        stepper.place(_buy(stop_loss=FromFill(2.0), targets=targets), _T)
+        stepper.step(_tick(1, 3904.86))  # the next tick: its ask 3905.16
+        (pos,) = stepper.positions
+        assert pos.price == 3905.16
+        assert pos.stop_loss == 3903.16  # 200 points under the fill
+        assert [t.price for t in pos.targets] == [3909.16, 3911.16]  # 2R, and 6.00
+        assert [t.share for t in pos.targets] == [0.5, 1.0]
+        assert pos.risk == pytest.approx(40.0)  # 0.20 lots × 100 × 2.00
+
+    def test_a_sells_count_the_other_way_from_the_bid(self):
+        stepper = _stepper(3906.29)
+        stepper.place(_sell(stop_loss=FromFill(2.0), targets=(Target(FromFill(r=2)),)), _T)
+        stepper.step(_tick(1, 3904.86))
+        (pos,) = stepper.positions
+        assert (pos.price, pos.stop_loss, pos.targets[0].price) == (3904.86, 3906.86, 3900.86)
+
+    def test_an_r_counts_from_a_stop_given_as_a_price(self):
+        stepper = _stepper(3905.16)  # #2's: the ask 3905.46
+        stepper.place(_buy(stop_loss=3903.46, targets=(Target(FromFill(r=2)),)), _T)
+        stepper.step(_tick(1, 3904.73))  # its fill: 3905.03
+        (pos,) = stepper.positions
+        assert pos.stop_loss == 3903.46  # a price stays a price
+        assert pos.targets[0].price == 3908.17  # 3905.03 + 2 × 1.57
+
+    def test_before_the_fill_they_count_from_the_price_it_would_fill_at_now(self):
+        stepper = _stepper(3906.29)
+        order = _buy(stop_loss=FromFill(2.0), targets=(Target(FromFill(r=2)),))
+        preview = stepper.preview(order, _T)
+        assert preview["risk"] == pytest.approx(40.0)
+        assert preview["target_r"] == [pytest.approx(2.0)]
+        stepper.place(order, _T)
+        (pending,) = stepper.orders
+        assert (pending.stop_loss, pending.targets[0].price) == (3904.59, 3910.59)
+
+    def test_a_size_by_risk_risks_that_wherever_it_fills(self):
+        stepper = _stepper(3906.29)
+        size = Size("risk_money", 40)
+        stepper.place(Order(side="buy", kind="market", size=size, stop_loss=FromFill(2.0)), _T)
+        stepper.step(_tick(1, 3904.86))
+        (pos,) = stepper.positions
+        assert pos.lots == 0.20
+        assert pos.risk == pytest.approx(40.0)
+
+    def test_the_checks_are_a_prices(self):
+        stepper = _stepper(3906.29)  # bid 3906.29, ask 3906.59
+        with _refused("The stop loss of a buy must be below the bid 3906.29"):
+            stepper.place(_buy(stop_loss=FromFill(0.20)), _T)  # 3906.39: over the bid
+        with pytest.raises(ValueError, match="^Only a market order's stop and targets count"):
+            _buy(ORDER_LIMIT, price=3900.0, stop_loss=FromFill(2.0))
+        with pytest.raises(ValueError, match="^Only a market order's stop and targets count"):
+            _buy(ORDER_STOP, price=3910.0, targets=(Target(FromFill(4.0)),))
+        with pytest.raises(ValueError, match="^A target in R needs a stop loss"):
+            _buy(targets=(Target(FromFill(r=2)),))
+        with pytest.raises(ValueError, match="by a distance, not in R"):
+            _buy(stop_loss=FromFill(r=1))
+        with pytest.raises(ValueError, match="^FromFill takes a distance or an r"):
+            FromFill()
+        with pytest.raises(ValueError, match="^FromFill.distance must be a number > 0"):
+            FromFill(0)
+
+    def test_a_position_takes_prices_only(self):
+        stepper = _stepper(3906.29)
+        ticket = stepper.place(_buy(stop_loss=FromFill(2.0)), _T)
+        stepper.step(_tick(1, 3904.86))
+        with _refused(f"#{ticket} is a position: its stop is a price, it has filled"):
+            stepper.modify(ticket, stop_loss=FromFill(1.0))
+        with _refused("Only a market order's targets count from its fill: give this one a price"):
+            stepper.modify(ticket, targets=(Target(FromFill(r=2)),))
+
+
 class TestMargin:
     def test_an_order_that_needs_more_than_the_free_margin_is_refused(self):
         stepper = _stepper(3899.01, leverage=1)  # 0.20 lots of gold: $77,986.20
@@ -820,6 +904,7 @@ def test_the_names_are_exported_from_simulate():
         "SIZE_VALUE",
         "CLOSE_REASON_HAND",
         "CLOSE_REASON_HAND_PARTIAL",
+        "FromFill",
     ):
         assert name in simulate.__all__ and hasattr(simulate, name), name
     # the values of broker's constants of the same names
