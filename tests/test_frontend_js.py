@@ -4891,14 +4891,45 @@ out.refused = [document.getElementById('tk-preview').textContent,
                document.getElementById('tk-preview').classList.contains('bad')];
 """)
     assert result["topLevelError"] is None
+    # TP1 in R goes as an R: it counts from the fill (Q7.6 a); the stop typed as a price
+    # stays a price
     assert result["order"] == {
         "side": "buy", "kind": "market", "price": None, "size": ["lots", 0.2],
-        "stop_loss": 3897.13, "targets": [[3906.13, 1]], "stop_to_entry_after_tp1": False,
+        "stop_loss": 3897.13, "targets": [[{"r": 2}, 1]], "stop_to_entry_after_tp1": False,
         "stop_to_tp1_after_tp2": False, "expiry": None,
     }  # fmt: skip
     assert result["preview"] == ("0.2 lots · risk $60.00 (0.60 %) · margin $780.03 · TP1 2.00R")
     assert result["place"] == "Buy 0.2"
     assert result["refused"] == ["0.015 lots is not a multiple of the lot step 0.01", True]
+
+
+def test_a_market_orders_points_and_r_go_as_distances_from_its_fill_a_limits_as_prices():
+    """Q7.6 (a), the check of P7.3: counted from the price the page showed, a market
+    buy's «S/L 200 points, TP1 2R» filled a tick later had its stop 0.57 from the fill.
+    A market order's go to the server as distances, which counts them from its fill; a
+    limit's count from its own price, as before."""
+    result = _trading("""
+tell(TRADED);
+await tick(5);
+sent();
+const put = (id, v) => { document.getElementById(id).value = v; };
+put('tk-sl', '200'); put('tk-sl-u', 'points');
+put('tk-tp1', '2'); put('tk-tp1-u', 'R');
+put('tk-tp2', '600'); put('tk-tp2-u', 'points');
+ev('tkChanged')();
+await tick(200);
+out.market = Object.assign({}, lastOf('preview').order);
+ev('tkKind')('limit');
+put('tk-price', '3899.00');
+ev('tkChanged')();
+await tick(200);
+out.limit = Object.assign({}, lastOf('preview').order);
+""")
+    assert result["topLevelError"] is None
+    assert result["market"]["stop_loss"] == {"from_fill": 2}
+    assert result["market"]["targets"] == [[{"r": 2}, 0.5], [{"from_fill": 6}, 1]]
+    assert result["limit"]["stop_loss"] == 3897.0
+    assert result["limit"]["targets"] == [[3903.0, 0.5], [3905.0, 1]]
 
 
 def test_place_by_lines_arms_the_charts_and_the_ticket_and_the_lines_follow_each_other():
