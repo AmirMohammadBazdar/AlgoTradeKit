@@ -11,6 +11,10 @@ charts and report, on one port::
     /s/<id>/report/          its report                         socket  /s/<id>/report/ws
                              the page's replay bar (Part 6)     socket  /s/<id>/ws?view=page
 
+The report's socket carries the key its page was opened with (Part 9): its «What
+if» section changes the backtest's scenarios and its trades' plans there.  The
+report comes first on it, then the page's access, then the what-if.
+
 The chart and report pages open ``ws`` beside their own address, so they work
 here as they do at the root of their own servers.
 
@@ -97,6 +101,8 @@ _NEWEST = {
     "journal": ("journal",),
     "markers": ("markers",),
     "strategy_switch": ("strategy_switch",),
+    "whatif": ("whatif",),
+    "whatif_progress": ("whatif_progress",),
 }
 _MERGED = "candles"
 #: What a manual page is sent first when it connects, in this order (Part 7: the
@@ -554,16 +560,29 @@ class ManualServer:
             if not owner._is_open(bid):
                 await websocket.close(code=CLOSE_CODE)
                 return
+            editor = _may_edit(owner.key, websocket.query_params.get("key"))
             channel = report_channel(bid)
             peer = Peer(websocket, f"{bid} report ← {_client(websocket)}")
+
+            def reply(message: dict) -> None:
+                self._call(peer.put, _json(message))
+
             with self._lock:
-                kept = self._kept.get(channel, {}).get("report")
-            if kept is not None:
-                peer.put(_json(kept))
+                kept = dict(self._kept.get(channel, {}))
+            if "report" in kept:  # the report first: a page reads it first
+                peer.put(_json(kept["report"]))
+            peer.put(_json({"type": "access", "edit": editor}))
+            if "whatif" in kept:
+                peer.put(_json(kept["whatif"]), "whatif")
             self._join(channel, peer)
+            owner._report_opened(bid)  # the what-if works while a report page is open
             try:
                 while True:
-                    await websocket.receive_text()  # the report has nothing to ask yet
+                    raw = await websocket.receive_text()
+                    try:
+                        owner._report_message(bid, _marked(raw, editor), reply)
+                    except Exception:
+                        pass
             except (WebSocketDisconnect, RuntimeError):
                 pass
             finally:
@@ -575,6 +594,10 @@ class ManualServer:
 
     def _join(self, channel: tuple, peer: Peer) -> None:
         self._peers.setdefault(channel, set()).add(peer)
+
+    def has_pages(self, channel: tuple) -> bool:
+        """Whether a page is connected on *channel* (read from any thread)."""
+        return bool(self._peers.get(channel))
 
     def _leave(self, channel: tuple, peer: Peer) -> None:
         peers = self._peers.get(channel)
@@ -604,9 +627,9 @@ class ManualServer:
 
     def send(self, channel: tuple, message: dict) -> None:
         """Send *message* to every page on *channel*; an ``init``, a
-        ``navigate_to_candle``, a ``report_data``, the replay's state and the
-        trading page's ``trading``, ``history`` and ``journal`` are kept for the
-        pages that connect later."""
+        ``navigate_to_candle``, a ``report_data``, the what-if, the replay's state
+        and the trading page's ``trading``, ``history`` and ``journal`` are kept
+        for the pages that connect later."""
         kind = message.get("type")
         if kind == "init":
             self.keep(channel, "init", message)
@@ -614,6 +637,8 @@ class ManualServer:
             self.keep(channel, "navigate", message)
         elif kind == "report_data":
             self.keep(channel, "report", message)
+        elif kind == "whatif":
+            self.keep(channel, "whatif", message)
         elif kind in _PAGE_KEPT or kind in _CHART_KEPT:
             self.keep(channel, kind, message)
         late = kind if kind in _NEWEST or kind == _MERGED else None
