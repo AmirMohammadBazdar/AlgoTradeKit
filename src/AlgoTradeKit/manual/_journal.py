@@ -22,12 +22,35 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ..simulate import FromFill
+
 SESSION_FILE = "session.json"
 JOURNAL_FILE = "journal.jsonl"
 #: ``session.json`` is written at most this often (and when the session is saved).
 SAVE_EVERY_S = 2.0
 #: The folder's layout; a later layout raises its number.
 FORMAT = 1
+
+
+def level_json(value: Any) -> Any:
+    """A stop or a target as the journal keeps it: its price (or ``None``), or —
+    a market order's, counted from its fill — ``{"from_fill": distance}`` or a
+    target's ``{"r": r}``."""
+    if isinstance(value, FromFill):
+        return {"from_fill": value.distance} if value.distance is not None else {"r": value.r}
+    return value
+
+
+def level_of(value: Any) -> Any:
+    """What ``level_json`` wrote, read back: a price stays a price, ``None`` stays
+    ``None``."""
+    if isinstance(value, dict):
+        if set(value) == {"from_fill"}:
+            return FromFill(float(value["from_fill"]))
+        if set(value) == {"r"}:
+            return FromFill(r=float(value["r"]))
+        raise ValueError(f"Not a stop or a target: {value!r}")
+    return value
 
 
 def write_json(path: Path, data: dict[str, Any]) -> None:
