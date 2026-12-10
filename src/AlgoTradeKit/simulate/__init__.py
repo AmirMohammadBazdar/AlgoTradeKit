@@ -79,6 +79,8 @@ Classes
     SimulateReport       — complete statistical report
     ClosedTrade          — immutable record of one completed trade
     Order, Size, Target  — a hand order, its size and its targets (v1.4.0)
+    FromFill             — a market order's stop or target counted from its fill:
+                           a distance, or a target's R (v1.4.0)
     OpenPosition, PendingOrder — the stepper's open positions and pending orders (v1.4.0)
     OrderRefused         — an order, change or close the account refuses (v1.4.0)
     DrawdownPeriod       — one peak-to-trough drawdown event
@@ -147,6 +149,7 @@ from ._orders import (
     SIZE_VALUE,
     STOP_TO_ENTRY,
     STOP_TO_PREVIOUS,
+    FromFill,
     OpenPosition,
     Order,
     OrderRefused,
@@ -225,6 +228,7 @@ __all__ = [
     "Order",
     "Size",
     "Target",
+    "FromFill",
     "OrderRefused",
     "OpenPosition",
     "PendingOrder",
