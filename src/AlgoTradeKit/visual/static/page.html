@@ -1862,7 +1862,11 @@ function tkTarget(k, entry, stop){
   }
   return v;
 }
-// The ticket as the server takes an order (the journal's shape), or what does not read
+// The ticket as the server takes an order (the journal's shape), or what does not read.
+// A market order's stop and targets typed in points or R go as distances from its fill
+// — {from_fill: 2.0}, a target's {r: 2} — and become prices on the tick that fills it
+// (Q7.6 a): the price this page shows is a tick or more old by then.  `stop` and
+// `prices` are where they would be now, for the lines.
 function tkOrder(){
   const entry = tkEntry();
   const stop = tkStop(entry);
@@ -1870,18 +1874,25 @@ function tkOrder(){
   if([stop, ...prices].some(v => Number.isNaN(v))){
     return {entry, error: 'A field does not read: points and R count from the entry, R from the stop.'};
   }
+  const market = tk.kind === 'market', point = (mtrade && mtrade.point) || 0.01;
+  const level = (price, value, unit) => {
+    if(market && unit === 'points') return {from_fill: roundP(value * point)};
+    if(market && unit === 'R') return {r: value};
+    return roundP(price);
+  };
   const set = prices.map((p, i) => [p, i + 1]).filter(([p]) => p != null);
   const targets = set.map(([p, k], j) => {
-    if(j === set.length - 1) return [roundP(p), 1];
+    const at = level(p, tkNum('tk-tp' + k), tkVal(`tk-tp${k}-u`));
+    if(j === set.length - 1) return [at, 1];
     const s = tkNum(`tk-tp${k}-s`);
-    return [roundP(p), s != null && s > 0 && s < 100 ? s / 100 : 0.5];
+    return [at, s != null && s > 0 && s < 100 ? s / 100 : 0.5];
   });
-  const expiry = tk.kind === 'market' ? null : manualParse(tkVal('tk-exp'));
-  return {entry, order: {
+  const expiry = market ? null : manualParse(tkVal('tk-exp'));
+  return {entry, stop, prices, order: {
     side: tk.side, kind: tk.kind,
-    price: tk.kind === 'market' ? null : tkNum('tk-price'),
+    price: market ? null : tkNum('tk-price'),
     size: [tkVal('tk-size-m') || 'lots', tkNum('tk-size')],
-    stop_loss: stop == null ? null : roundP(stop), targets,
+    stop_loss: stop == null ? null : level(stop, tkNum('tk-sl'), tkVal('tk-sl-u')), targets,
     stop_to_entry_after_tp1: !!(tkEl('tk-r1') && tkEl('tk-r1').checked),
     stop_to_tp1_after_tp2: !!(tkEl('tk-r2') && tkEl('tk-r2').checked),
     expiry: expiry == null ? null : expiry,
@@ -2020,13 +2031,13 @@ function tkLinesPost(){
   const win = frames[tk.lines.view];
   if(!win){ tk.lines = null; return; }
   const o = tkOrder();
-  const entry = o.entry, stop = o.order ? o.order.stop_loss : null;
+  const entry = o.entry, stop = o.order ? o.stop : null;   // where they would be now
   const lines = [];
   if(entry != null && Number.isFinite(entry)){
     lines.push({which: 'entry', price: roundP(entry), color: '#58a6ff', drag: tk.kind !== 'market',
                 label: `${tk.side === 'buy' ? 'Buy' : 'Sell'}${tk.kind !== 'market' ? ' ' + tk.kind : ''}`});
   }
-  if(stop != null && Number.isFinite(stop)) lines.push({which: 'sl', price: stop, label: 'S/L', color: '#ef5350', drag: true});
+  if(stop != null && Number.isFinite(stop)) lines.push({which: 'sl', price: roundP(stop), label: 'S/L', color: '#ef5350', drag: true});
   [1, 2, 3].forEach(k => {
     const p = tkTarget(k, entry, stop);
     if(p == null || !Number.isFinite(p)) return;
