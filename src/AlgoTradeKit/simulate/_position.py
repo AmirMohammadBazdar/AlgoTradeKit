@@ -19,6 +19,8 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+from ._orders import STOP_TO_ENTRY, STOP_TO_PREVIOUS
+
 if TYPE_CHECKING:
     from ._config import SimulateConfig
 
@@ -56,8 +58,15 @@ class _HandPlan:
     level_lots : list[float | None]
         The lots each target closes, worked out from its share of
         ``lots_opened`` when the order was placed; ``None`` for the last: the rest.
+        (A what-if's position, ``SimulationStepper.enter``: 0 for a target that
+        closes nothing, ``None`` for one that closes the rest.)
     stop_to_entry_after_tp1, stop_to_tp1_after_tp2 : bool
         The position's stop rules.
+    stops_after : tuple[str | None, ...] | None
+        One stop rule per target (v1.4.0, a what-if's position:
+        ``SimulationStepper.enter``): what the stop does once that target is
+        reached — ``"entry"``, ``"previous"`` (to the target before it) or
+        ``None`` (it stays).  ``None`` — the two switches above say it.
     lots_opened : float
         The lots filled.
     contract : float
@@ -80,6 +89,7 @@ class _HandPlan:
         "contract",
         "exit_fee_rate",
         "comment",
+        "stops_after",
     )
 
     def __init__(
@@ -93,6 +103,7 @@ class _HandPlan:
         contract: float,
         exit_fee_rate: float | None,
         comment: str,
+        stops_after: tuple | None = None,
     ) -> None:
         self.kind = kind
         self.targets = targets
@@ -103,6 +114,20 @@ class _HandPlan:
         self.contract = contract
         self.exit_fee_rate = exit_fee_rate
         self.comment = comment
+        self.stops_after = stops_after
+
+    def stop_after(self, level: int) -> str | None:
+        """What the stop does once target *level* is reached (0 for TP1):
+        ``"entry"``, ``"previous"`` (to the target before it) or ``None`` (it
+        stays).  Without ``stops_after``: to the entry after TP1 when
+        ``stop_to_entry_after_tp1``, to TP1 after TP2 when ``stop_to_tp1_after_tp2``."""
+        if self.stops_after is not None:
+            return self.stops_after[level] if level < len(self.stops_after) else None
+        if level == 0 and self.stop_to_entry_after_tp1:
+            return STOP_TO_ENTRY
+        if level == 1 and self.stop_to_tp1_after_tp2:
+            return STOP_TO_PREVIOUS
+        return None
 
 
 # ---------------------------------------------------------------------------
