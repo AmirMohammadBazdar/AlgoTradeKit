@@ -41,6 +41,12 @@ it walks on a thread of its own (``StrategyWalk``), and each chart with its
 «STRATEGY» switch on shows its drawings as they stood at the replay's time and
 its signals whose candle has closed — never what it did later.  It is a
 picture: it never trades, and its drawings go back where they were.
+
+The what-if (Part 9): the bar's selector «What if: off · As traded · …» shows
+one scenario's trades on every chart instead of the trades' lines — each trade
+closed by the replay's time as a position box from its entry to its last exit,
+each still open running to the newest candle — as the backtest's what-if worker
+(``WhatIfWorker``) works them out, when the replay pauses.  A picture too.
 """
 
 from __future__ import annotations
@@ -58,6 +64,7 @@ from typing import Any
 
 from ..data._utils import TIMEFRAME_MS, normalize_timeframe
 from ..simulate import ORDER_MARKET
+from ..visual.indicator_renderer import draw_trade_group
 from ._charts import (
     DAY,
     MIN,
@@ -122,6 +129,7 @@ _EDITS = frozenset(
         "modify",
         "close",
         "cancel",
+        "whatif_show",
     }
 )
 _DRAWING_MESSAGES = ("drawing_updated", "drawing_deleted", "drawing_lock_changed")
@@ -179,6 +187,10 @@ class Replay:
         self._journal_sent = -1
         # The strategy (Part 8): its walk, when the backtest shows it (Q8.3 a)
         self.walk: StrategyWalk | None = None
+        # The what-if (Part 9): the backtest's worker (set by its _Open), and the
+        # scenario the charts show — its trades as the worker last sent them
+        self.whatif: Any = None
+        self._whatif_payload: dict | None = None
 
     # ------------------------------------------------------------------
     # Made, started, stopped (any thread but the replay's own)
@@ -331,6 +343,14 @@ class Replay:
             self._state()
         elif kind == "strategy_setting":  # the panel's «Strategy on the charts» (Q8.3 a)
             self._strategy_setting(bool(args[0]))
+        elif kind == "whatif":  # the scenario the charts show, worked out (or none)
+            self._whatif_payload = args[0]
+            for feed in self.feeds.values():
+                self._put_whatif(feed)
+            self._trades_changed()
+            self._state()
+        elif kind == "whatif_options":  # a scenario kept, changed or deleted
+            self._state()
 
     # ------------------------------------------------------------------
     # The page's requests
@@ -380,6 +400,8 @@ class Replay:
             return
         elif kind in ("place", "modify", "close", "cancel"):
             self._trade(kind, message, reply)
+        elif kind == "whatif_show":
+            self._whatif_show(message.get("scenario"))
         else:
             return
         self._state()
@@ -428,9 +450,13 @@ class Replay:
 
     def _trades_changed(self) -> None:
         """Each chart's trade lines, and the toolbox's History and Journal, as the
-        session stands now (each sent only when it changed)."""
+        session stands now (each sent only when it changed).  While the charts show
+        a what-if scenario (Part 9) its trades take the lines' place."""
         session = self.session
-        lines = trade_lines(session.positions, session.orders, self.digits)
+        if self._whatif_payload is not None:
+            lines: dict[str, dict] = {}
+        else:
+            lines = trade_lines(session.positions, session.orders, self.digits)
         if lines != self._lines:
             for feed in self.feeds.values():
                 self._put_lines(feed, self._lines, lines)
@@ -602,6 +628,55 @@ class Replay:
             feed.view.send({"type": "add_drawing", "drawing": known.to_dict()})
         else:
             feed.view.send({"type": "update_drawing", "drawing": known.to_dict()})
+
+    # ------------------------------------------------------------------
+    # The what-if on the charts (Part 9)
+    # ------------------------------------------------------------------
+
+    def _whatif_show(self, scenario: Any) -> None:
+        """The bar's selector: a scenario's trades on every chart, or none."""
+        worker = self.whatif
+        if worker is None:
+            raise _Refused("The what-if is not ready yet.")
+        sid = str(scenario) if scenario else None
+        if sid is not None and sid not in worker.store.ids():
+            raise _Refused("No such scenario.")
+        worker.post("show", sid)
+
+    def _put_whatif(self, feed: ChartFeed, *, send: bool = True) -> None:
+        """A chart's boxes of the scenario shown (Q9.2 a): each of its trades closed
+        by the replay's time from its entry to its last exit (the stop's moves as
+        segments), each still open running to the newest candle.  A picture: they
+        cannot be dragged or deleted.  Only the trades that changed are drawn again.
+        *send* false: a whole init follows, which carries them."""
+        wanted = _whatif_groups(self._whatif_payload)
+        chart = feed.chart
+        out: list[dict] = []
+        shown, chart._shown = chart._shown, False  # sent below, the cache refreshed once
+        try:
+            for ticket in list(feed.whatif_ids):
+                if wanted.get(ticket) != feed.whatif_drawn.get(ticket):
+                    for did in feed.whatif_ids.pop(ticket):
+                        chart.remove_drawing(did)
+                        out.append({"type": "remove_drawing", "id": did})
+                    feed.whatif_drawn.pop(ticket, None)
+            for ticket, group in wanted.items():
+                if ticket in feed.whatif_ids:
+                    continue
+                before = len(chart._drawings)
+                _draw_whatif(chart, group)
+                made = chart._drawings[before:]
+                for drawing in made:
+                    drawing.editable, drawing.deletable, drawing.locked = False, False, True
+                    out.append({"type": "add_drawing", "drawing": drawing.to_dict()})
+                feed.whatif_ids[ticket] = [d.id for d in made]
+                feed.whatif_drawn[ticket] = group
+        finally:
+            chart._shown = shown
+        if send and shown and out:
+            for message in out:
+                feed.view.send(message)
+            chart._refresh_init_cache()
 
     def _send_trading(self) -> None:
         """What the ticket needs of the symbol and the backtest (kept for every
@@ -920,6 +995,7 @@ class Replay:
         chart._shown = True
         if self._lines:  # a chart added later: the trades' lines as the others have them
             self._put_lines(feed, {}, self._lines)
+        self._put_whatif(feed, send=False)  # and the what-if's boxes (Part 9)
         self._show_strategy(feed, self.session.clock, whole=True, send=False)
         chart._send_init()
         self._send_markers(feed)
@@ -1143,9 +1219,19 @@ class Replay:
                 "waiting": self.waiting is not None,
                 "charts": {vid: feed.counts() for vid, feed in self.feeds.items()},
                 "strategy": self.walk.status() if self.walk is not None else None,
+                "whatif": self._whatif_state(),
                 **self._account(),
             },
         )
+
+    def _whatif_state(self) -> dict | None:
+        """The bar's selector: the scenarios, and the one the charts show."""
+        worker = self.whatif
+        if worker is None:
+            return None
+        store = worker.store
+        shown = self._whatif_payload.get("id") if self._whatif_payload else None
+        return {"options": store.options(), "shown": shown}
 
     def _account(self) -> dict[str, Any]:
         """The toolbox's Trade tab: the account, the positions and the orders at the
@@ -1208,6 +1294,51 @@ class Replay:
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+def _whatif_groups(payload: dict | None) -> dict[int, dict]:
+    """The scenario's trades, each as what draws it: ``{"closed": markers}`` (its
+    slices together) or ``{"open": the open trade}``, by ticket."""
+    if not payload:
+        return {}
+    groups: dict[int, dict] = {}
+    for marker in payload.get("markers") or ():
+        groups.setdefault(int(marker["trade_id"]), {"closed": []})["closed"].append(marker)
+    for trade in payload.get("open") or ():
+        groups[int(trade["ticket"])] = {"open": trade}
+    return groups
+
+
+def _draw_whatif(chart: Any, group: dict) -> None:
+    """One trade of a scenario on *chart*: a closed one as a backtest's chart draws
+    it (``draw_trade_group``), an open one as a box to the newest candle.  A trade
+    without a stop draws its loss zone at its entry."""
+    if "open" in group:
+        trade = group["open"]
+        entry = float(trade["price"])
+        stop = trade.get("stop_loss")
+        chart.add_position_box(
+            open_time=int(trade["time"]) // 1000,
+            close_time=None,
+            entry_price=entry,
+            stop_loss=entry if stop is None else float(stop),
+            take_profit=trade.get("target"),
+            direction="long" if trade["side"] == "buy" else "short",
+            net_pnl=float(trade.get("profit") or 0.0),
+            trade_id=int(trade["ticket"]),
+            rr_ratio=float(trade.get("r") or 0.0),
+            planned_tp=trade.get("first_target"),
+        )
+        return
+    markers = []
+    for marker in group["closed"]:
+        marker = dict(marker)
+        if marker.get("initial_stop_loss") is None:
+            marker["initial_stop_loss"] = marker["entry_price"]
+        history = marker.get("sl_history") or ()
+        marker["sl_history"] = [state for state in history if state.get("sl") is not None]
+        markers.append(marker)
+    draw_trade_group(chart, markers)
 
 
 def _strategy_drawing(sid: str, drawing: dict) -> dict:
