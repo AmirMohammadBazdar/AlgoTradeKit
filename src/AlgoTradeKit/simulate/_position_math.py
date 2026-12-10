@@ -70,6 +70,8 @@ from ._orders import (
     SIZE_LOTS,
     SIZE_RISK_PERCENT,
     SIZE_VALUE,
+    STOP_TO_ENTRY,
+    STOP_TO_PREVIOUS,
     OrderRefused,
     Size,
     Target,
@@ -190,17 +192,19 @@ def advance_multi_rr(pos: _InternalPosition, timestamp: int) -> None:
 
     A hand position (``pos.hand``, v1.4.0) moves its stop only by its own rules:
     to the entry after TP1 when ``stop_to_entry_after_tp1``, to TP1 after TP2
-    when ``stop_to_tp1_after_tp2`` — and never back, past a stop already
+    when ``stop_to_tp1_after_tp2`` (a what-if's position: the rule of each
+    target, ``_HandPlan.stop_after``) — and never back, past a stop already
     further on.
 
     Also records the new SL state in ``pos.sl_history`` (v0.7.4).
     """
     hand = pos.hand
     if hand is not None:
-        if pos.last_rr_hit == 0 and hand.stop_to_entry_after_tp1:
+        rule = hand.stop_after(pos.last_rr_hit)
+        if rule == STOP_TO_ENTRY:
             _tighten_stop(pos, pos.entry_price)
-        elif pos.last_rr_hit == 1 and hand.stop_to_tp1_after_tp2:
-            _tighten_stop(pos, pos.tp_level_prices[0])
+        elif rule == STOP_TO_PREVIOUS and pos.last_rr_hit > 0:
+            _tighten_stop(pos, pos.tp_level_prices[pos.last_rr_hit - 1])
     # Move SL
     elif pos.last_rr_hit == 0:
         pos.stop_loss = pos.entry_price      # break-even
@@ -1156,6 +1160,45 @@ def hand_level_lots(
                 f"{lots_text(vmin, step)}"
             )
         out.append(part)
+    return out
+
+
+def scenario_level_lots(
+    shares: tuple[float, ...] | list[float],
+    lots_opened: float,
+    config: SimulateConfig,
+) -> list[float | None]:
+    """
+    The lots each target of a what-if's position closes (v1.4.0,
+    ``SimulationStepper.enter``): its share of *lots_opened*, rounded down to the
+    lot step; the last target closes what is left (``None``).
+
+    It never refuses, for the trade's entry is a fact: a target that would close
+    less than ``volume_min`` closes nothing (0 — its stop rule still applies), and
+    one that would leave less than ``volume_min`` open closes it all (``None``).
+    """
+    step = getattr(config, "volume_step", None)
+    vmin = getattr(config, "volume_min", None)
+    left = lots_opened
+    out: list[float | None] = []
+    for i, share in enumerate(shares):
+        if left <= SIZE_EPSILON:
+            out.append(0.0)  # closed by an earlier target: never reached
+            continue
+        if i == len(shares) - 1:
+            out.append(None)
+            continue
+        part = _floor_to_step(float(share) * lots_opened, step)
+        if part <= 0 or (vmin is not None and part < vmin * (1.0 - 1e-9)):
+            out.append(0.0)
+            continue
+        rest = round(left - part, 10)
+        if rest <= SIZE_EPSILON or (vmin is not None and rest < vmin * (1.0 - 1e-9)):
+            out.append(None)
+            left = 0.0
+            continue
+        out.append(part)
+        left = rest
     return out
 
 
