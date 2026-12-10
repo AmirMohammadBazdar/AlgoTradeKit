@@ -38,6 +38,12 @@ SIZE_VALUE = "value"  # a position worth this much: lots × contract size × pri
 #: A position takes at most this many targets.
 MAX_TARGETS = 3
 
+#: What a position's stop does once one of its targets is reached (v1.4.0: one rule
+#: per target, ``SimulationStepper.enter``); ``None`` — it stays where it is.
+STOP_TO_ENTRY = "entry"  # to the entry
+STOP_TO_PREVIOUS = "previous"  # to the target before it
+STOP_RULES = (None, STOP_TO_ENTRY, STOP_TO_PREVIOUS)
+
 _KINDS = (ORDER_MARKET, ORDER_LIMIT, ORDER_STOP)
 _SIDES = (SIDE_BUY, SIDE_SELL)
 _SIZE_MODES = (SIZE_LOTS, SIZE_RISK_PERCENT, SIZE_RISK_MONEY, SIZE_VALUE)
