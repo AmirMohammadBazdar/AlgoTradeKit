@@ -59,6 +59,8 @@ from ._journal import (
     SESSION_FILE,
     Saver,
     append_line,
+    level_json,
+    level_of,
     read_json,
     read_lines,
     write_json,
@@ -1068,8 +1070,8 @@ def _order_dict(order: Order) -> dict[str, Any]:
         "kind": order.kind,
         "price": order.price,
         "size": [order.size.mode, order.size.value],
-        "stop_loss": order.stop_loss,
-        "targets": [[t.price, t.share] for t in order.targets],
+        "stop_loss": level_json(order.stop_loss),
+        "targets": [[level_json(t.price), t.share] for t in order.targets],
         "stop_to_entry_after_tp1": order.stop_to_entry_after_tp1,
         "stop_to_tp1_after_tp2": order.stop_to_tp1_after_tp2,
         "expiry": order.expiry,
@@ -1084,8 +1086,8 @@ def _order_from(data: dict[str, Any], lots: float) -> Order:
         kind=data["kind"],
         price=data["price"] if data["kind"] != ORDER_MARKET else None,
         size=Size("lots", lots),
-        stop_loss=data["stop_loss"],
-        targets=tuple(Target(price, share) for price, share in data["targets"]),
+        stop_loss=level_of(data["stop_loss"]),
+        targets=tuple(Target(level_of(price), share) for price, share in data["targets"]),
         stop_to_entry_after_tp1=data["stop_to_entry_after_tp1"],
         stop_to_tp1_after_tp2=data["stop_to_tp1_after_tp2"],
         expiry=data["expiry"],
@@ -1095,16 +1097,20 @@ def _order_from(data: dict[str, Any], lots: float) -> Order:
 
 def _changes_out(changes: dict[str, Any]) -> dict[str, Any]:
     out = dict(changes)
+    if "stop_loss" in out:
+        out["stop_loss"] = level_json(out["stop_loss"])
     if "targets" in out:
-        out["targets"] = [[t.price, t.share] for t in (out["targets"] or ())]
+        out["targets"] = [[level_json(t.price), t.share] for t in (out["targets"] or ())]
     return out
 
 
 def _changes_in(changes: dict[str, Any]) -> dict[str, Any]:
     out = dict(changes)
+    if "stop_loss" in out:
+        out["stop_loss"] = level_of(out["stop_loss"])
     if "targets" in out and out["targets"] is not None:
         out["targets"] = tuple(
-            t if isinstance(t, Target) else Target(t[0], t[1]) for t in out["targets"]
+            t if isinstance(t, Target) else Target(level_of(t[0]), t[1]) for t in out["targets"]
         )
     return out
 
