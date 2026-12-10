@@ -63,6 +63,7 @@ from ._journal import (
     read_lines,
     write_json,
 )
+from ._whatif import Inputs, Scenario, Trade, WhatIfStore, run_scenario
 
 #: The two tick sources (``data.ticks_between``'s): the venue's, or made from 1m candles.
 TICKS_VENUE = "venue"
@@ -149,6 +150,10 @@ class ManualSession:
         # The replay's stop at an order's fill or a close (Part 6, _replay_to)
         self._halt = False
         self._halted_at: int | None = None
+        # The what-if (Part 9): each trade's fill and its plan then, made again
+        # with the account; whatif.json
+        self._fills: dict[int, Trade] = {}
+        self._whatif = WhatIfStore(self.path)
 
         # The journal: the actions in force, the checks in force, and where the
         # replay stood (journal_state).  The account is made again up to its last
@@ -355,6 +360,33 @@ class ManualSession:
     @property
     def free_margin(self) -> float:
         return self._stepper.free_margin
+
+    def what_if(self, scenario: str | Scenario) -> SimulateReport:
+        """
+        The backtest's trades under another way of managing them (v1.4.0, the
+        what-if): *scenario* is a ``Scenario``, or the name of one — a ready-made
+        one («All at TP1», «All at TP2», «Half at TP1, stop to entry, rest at
+        TP2») or one kept on the report page.  «As traded» is the backtest itself:
+        :meth:`report`.
+
+        Every trade keeps its fill — its time, side, price and lots — and its plan
+        as it filled, or as edited on the report page; the scenario's exits and
+        stop rules manage it, through the engine, on the backtest's ticks, up to
+        the replay's time.  The ``SimulateReport`` holds the scenario's closed
+        trades (a partial close is a slice with its trade's ``trade_id``), the
+        trades still open (``open_at_end``) and the balance after each close and
+        once an hour.
+        """
+        found = self._whatif.find(scenario)
+        if found is None:
+            return self.report()
+        return run_scenario(self._what_if_inputs(), found, self._whatif)
+
+    @property
+    def scenarios(self) -> list[str]:
+        """The what-if's scenarios by name: «As traded», the three other ready-made
+        ones, then those kept on the report page (``whatif.json``)."""
+        return [name for _sid, name in self._whatif.options()]
 
     def report(self) -> SimulateReport:
         """
@@ -648,6 +680,44 @@ class ManualSession:
             self.name = self.path.name
             self._journal_path = self.path / JOURNAL_FILE
             self._config.config_id = self.name
+            self._whatif.folder = self.path
+
+    def _what_if_trades(self) -> tuple[Trade, ...]:
+        """The trades filled by the replay's time, as they filled (Part 9)."""
+        with self._lock:
+            clock = self._clock
+            filled = [t for t in self._fills.values() if t.time <= clock]
+            return tuple(sorted(filled, key=lambda t: (t.time, t.ticket)))
+
+    def _what_if_inputs(self) -> Inputs:
+        """What the what-if reads of the backtest, where the replay stands (Part 9):
+        its trades as they filled, its closes by hand in force, its own report and
+        positions («As traded»), and what reads its ticks."""
+        with self._lock:
+            clock = self._clock
+            closes = tuple(
+                (
+                    int(a["at"]),
+                    int(a["ticket"]),
+                    None if a["action"] == "close" else float(a["lots"]),
+                )
+                for a in self._effective
+                if a["action"] in ("close", "close_part") and int(a["at"]) <= clock
+            )
+            return Inputs(
+                clock=clock,
+                start=self.start_ms,
+                end=self.end_ms,
+                name=self.name,
+                settings=dict(self._settings),
+                config=self._config,
+                trades=self._what_if_trades(),
+                closes=closes,
+                report=self.report(),
+                positions=self._stepper.positions,
+                broker=self._broker,
+                cache_dir=self._cache_dir,
+            )
 
     def _update_settings(self, **values: Any) -> None:
         """Keep more settings in ``session.json`` (the panel's: ``id``,
@@ -690,6 +760,7 @@ class ManualSession:
     def _remake(self, until: int) -> None:
         """Make the account again from the actions in force, up to *until*."""
         self._stepper = self._new_stepper()
+        self._fills = {}
         self._ticked = False
         start = self.start_ms
         balance = float(self._settings["balance"])
@@ -836,6 +907,8 @@ class ManualSession:
             seen = len(stepper.order_events)
             done = stepper.step({"timestamp": t, "bid": float(bids[i]), "ask": float(asks[i])})
             self._ticked = True
+            if len(stepper.order_events) > seen:
+                self._note_fills(stepper.order_events[seen:])
             if done:
                 closed.extend(done)
                 self._closed(done, t)
@@ -846,6 +919,32 @@ class ManualSession:
                 break
             i += 1
         return closed
+
+    def _note_fills(self, events: list[dict]) -> None:
+        """The orders that filled on the tick just played: each trade's fill and its
+        plan then, for the what-if (Part 9)."""
+        stepper = self._stepper
+        for event in events:
+            if event["event"] != "filled":
+                continue
+            ticket = int(event["ticket"])
+            pos = next((p for p in stepper.open_positions if p.trade_id == ticket), None)
+            hand = pos.hand if pos is not None else None
+            if hand is None:
+                continue
+            self._fills[ticket] = Trade(
+                ticket=ticket,
+                time=int(event["time"]),
+                side="buy" if pos.direction == "long" else "sell",
+                price=float(event["price"]),
+                lots=float(event["lots"]),
+                kind=hand.kind,
+                stop_loss=pos.stop_loss,
+                targets=tuple(t.price for t in hand.targets),
+                shares=tuple(t.share for t in hand.targets),
+                rules=(hand.stop_to_entry_after_tp1, hand.stop_to_tp1_after_tp2),
+                comment=hand.comment,
+            )
 
     def _hours(self, upto: int) -> None:
         """The balance once an hour of replay time, up to *upto*."""
