@@ -72,6 +72,7 @@ from ._orders import (
     SIZE_VALUE,
     STOP_TO_ENTRY,
     STOP_TO_PREVIOUS,
+    FromFill,
     OrderRefused,
     Size,
     Target,
@@ -1200,6 +1201,52 @@ def scenario_level_lots(
         out.append(part)
         left = rest
     return out
+
+
+def plan_from(
+    buy: bool,
+    entry: float,
+    stop_loss: float | FromFill | None,
+    targets: tuple[Target, ...],
+    digits: int | None = None,
+) -> tuple[float | None, tuple[Target, ...]]:
+    """
+    A market order's stop and targets as prices, counted from *entry* (v1.4.0): a
+    ``FromFill`` distance is that far from it — a buy's stop under it and its
+    targets over it, a sell's the other way — and an ``r`` that many times the
+    stop's distance from it; a price stays as it is.  Rounded to *digits* when
+    they are known.  On the tick that fills the order *entry* is its fill; before,
+    the price it would fill at now.  A price at or under 0 is refused.
+    """
+    side = 1.0 if buy else -1.0
+
+    def rounded(value: float) -> float:
+        return round(value, digits) if digits is not None else value
+
+    stop = stop_loss
+    if isinstance(stop, FromFill):
+        stop = rounded(entry - side * stop.distance)
+        if not stop > 0:
+            raise OrderRefused(
+                f"The stop loss {price_text(stop_loss.distance, digits)} from the fill "
+                f"{price_text(entry, digits)} would be at {price_text(stop, digits)}"
+            )
+    out = []
+    for number, target in enumerate(targets, 1):
+        price = target.price
+        if isinstance(price, FromFill):
+            if price.r is not None and stop is None:
+                raise OrderRefused(f"TP{number} in R needs a stop loss")
+            away = price.distance if price.distance is not None else price.r * abs(entry - stop)
+            price = rounded(entry + side * away)
+            if not price > 0:
+                raise OrderRefused(
+                    f"TP{number} from the fill {price_text(entry, digits)} would be at "
+                    f"{price_text(price, digits)}"
+                )
+            target = Target(price, target.share)
+        out.append(target)
+    return stop, tuple(out)
 
 
 def check_stop_and_targets(
