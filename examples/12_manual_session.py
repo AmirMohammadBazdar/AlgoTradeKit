@@ -18,7 +18,11 @@ What it shows (v1.4.0):
   the report's numbers (``session.report()``, a ``SimulateReport``);
 * the folder it keeps, ``session.json`` and ``journal.jsonl`` (one line per
   action), opened again with ``ManualSession.load``: the account is made again from
-  the actions and the ticks, and comes out the same.
+  the actions and the ticks, and comes out the same;
+* the what-if (``session.what_if``): the same trades — each its entry and its plan
+  as it filled — under the four ready-made scenarios side by side, and under one of
+  its own (``Scenario`` and ``Exit``): a third at TP1, a third at TP2, the rest at
+  3R.  The backtest itself («As traded») never changes.
 
 The 1m candles are kept a month per file in ``<folder>/_data`` and shared by every
 backtest there.  Each run makes a new backtest folder.  MetaTrader works the same
@@ -33,7 +37,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from AlgoTradeKit.broker import Broker, BrokerError
-from AlgoTradeKit.manual import ManualSession
+from AlgoTradeKit.manual import Exit, ManualSession, Scenario
 from AlgoTradeKit.simulate import Order, Size, Target
 
 MIN = 60_000
@@ -56,6 +60,10 @@ def play(to_ms: int) -> None:
     """Move the replay to *to_ms*; print the fills and closes on the way, in order."""
     lines = []
     for t in session.advance(to_ms):
+        kind = t.signal_metadata.get("order")
+        if t.trade_id not in seen and kind != "market":  # filled and closed on the way
+            lines.append((t.open_time, f"#{t.trade_id} the {kind} filled at {t.entry_price:,.2f}"))
+        seen.add(t.trade_id)
         lines.append((t.close_time, f"#{t.trade_id} closed {t.size:g} BTC at "
                       f"{t.exit_price:,.2f} ({t.close_reason}), {t.net_pnl:+,.2f} USDT"))
     for pos in session.positions:
@@ -93,28 +101,35 @@ session = ManualSession.create(
 )
 print(f"Backtest «{folder.name}» in {folder.parent}/: {day} 10:00–13:00 UTC, 10,000 USDT")
 
-# ── 10:05 — a market buy worth 3,000 USDT, then its plan ──────────────
+# ── 10:05 — a market buy worth 3,000 USDT, its plan with it ──────────
 session.advance(start + 5 * MIN)
-buy = session.place(Order(side="buy", kind="market", size=Size("value", 3_000)))
+_bid, ask = session.quote
+stop, tp1, tp2 = round(ask * 0.99, 2), round(ask * 1.005, 2), round(ask * 1.01, 2)
+buy = session.place(Order(
+    side="buy", kind="market", size=Size("value", 3_000), stop_loss=stop,
+    targets=(Target(tp1, 0.5), Target(tp2)), stop_to_entry_after_tp1=True,
+))
 session.advance(start + 5 * MIN + 15_000)  # its fill: the next tick (made ticks: ≤ 15 s apart)
-filled = session.positions[0]
+filled = next(p for p in session.positions if p.ticket == buy)
 seen.add(buy)
-bid = filled.price_now
-stop, tp1, tp2 = round(bid * 0.99, 2), round(bid * 1.005, 2), round(bid * 1.01, 2)
-session.modify(
-    buy, stop_loss=stop, targets=(Target(tp1, 0.5), Target(tp2)), stop_to_entry_after_tp1=True
-)
-print(f"\n{stamp(filled.time)}  #{buy} bought {filled.lots:g} BTC at {filled.price:,.2f} (the ask)")
-print(f"{stamp(session.clock)}  #{buy}: stop {stop:,.2f} · TP1 {tp1:,.2f} for half · "
-      f"TP2 {tp2:,.2f} · after TP1 the stop to the entry")
+print(f"\n{stamp(filled.time)}  #{buy} bought {filled.lots:g} BTC at {filled.price:,.2f} "
+      f"(the ask): stop {stop:,.2f} · TP1 {tp1:,.2f} for half · TP2 {tp2:,.2f} · after TP1 "
+      "the stop to the entry")
 
-# ── a buy limit worth 2,000 USDT, 0.2 % under the market ──────────────
+# ── a buy limit worth 2,000 USDT, 0.2 % under the market, its plan with it ──
 limit_price = round(filled.price * 0.998, 2)
-limit = session.place(
-    Order(side="buy", kind="limit", price=limit_price, size=Size("value", 2_000))
-)
+limit = session.place(Order(
+    side="buy", kind="limit", price=limit_price, size=Size("value", 2_000),
+    stop_loss=round(limit_price * 0.99, 2), targets=(Target(round(limit_price * 1.01, 2)),),
+))
 print(f"{stamp(session.clock)}  #{limit} buy limit at {limit_price:,.2f}, "
-      f"{session.orders[-1].lots:g} BTC")
+      f"{session.orders[-1].lots:g} BTC: stop 1 % under it, target 1 % over it")
+
+# ── a little later, #1's stop moved by hand (what you did: «As traded» keeps it) ──
+play(start + 10 * MIN)
+if any(p.ticket == buy for p in session.positions):
+    session.modify(buy, stop_loss=round(stop + (filled.price - stop) / 2, 2))
+    print(f"{stamp(session.clock)}  #{buy}: the stop moved by hand to half its distance")
 
 # ── 10:35 — half of an open position closed by hand ──────────────────
 play(start + 35 * MIN)
@@ -153,3 +168,21 @@ same = [(t.trade_id, t.exit_price, t.size) for t in again.trades] == [
 ]
 print(f"Opened again: {len(again.trades)} closes, balance {again.balance:,.2f} — "
       f"{'the same account' if same else 'a different account!'}")
+
+# ── What if: the same trades, managed other ways ──────────────────────
+# Each trade keeps its entry and its plan as it filled; the scenario manages its
+# exits, on the backtest's own ticks.  «As traded» is the backtest itself.
+thirds = Scenario("Thirds", (
+    Exit("tp1", 1 / 3, stop="entry"),     # a third at TP1, then the stop to the entry
+    Exit("tp2", 1 / 3, stop="previous"),  # a third at TP2, then the stop to TP1
+    Exit(3.0),                            # the rest at 3R
+))
+print("\nWhat if — the same entries, other exits:")
+print(f"    {'scenario':42s} {'net (USDT)':>12s}  trades  open")
+for scenario in [*again.scenarios, thirds]:
+    report = again.what_if(scenario)
+    name = getattr(scenario, "name", scenario)
+    still = {p["trade_id"] for p in report.open_at_end}
+    closed = {t.trade_id for t in report.closed_trades} - still
+    print(f"    {name:42s} {report.total_pnl:+12,.2f}  {len(closed):6d}  {len(still):4d}")
+print(f"The backtest's own report is still {again.report().total_pnl:+,.2f} USDT.")
