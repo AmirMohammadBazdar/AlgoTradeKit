@@ -366,6 +366,65 @@ class TestStreamingWhileConverted:
         assert len(times) == 2
         assert len(c._bars) == before + 2
 
+    def test_a_late_source_candle_builds_its_own_bucket(self):
+        # v1.4.0, the worked example of v140/QUESTIONS-STREAM.md at 5m: seeded
+        # 09:00 … 09:11, the forming 09:18 first (high 130), then 09:12 … 09:17.
+        # Before, 09:10's candle took 09:18's high and came after 09:15's.
+        t0 = 1796893200 * 1000  # 2026-12-10 09:00 UTC
+
+        def row(m, high=None):
+            o = 100.0 + m
+            return {
+                "timestamp": t0 + m * MIN_MS,
+                "open": o,
+                "high": o + 1 if high is None else high,
+                "low": o - 1,
+                "close": o + 0.5,
+                "volume": 1.0,
+            }
+
+        c = Chart(display_timeframe="5m")
+        c.set_data(pd.DataFrame([row(m) for m in range(12)]))
+        c.stream_from_atk(row(18, high=130.0))
+        for m in range(12, 18):
+            c.stream_from_atk(row(m))
+
+        times = [b["time"] for b in c._bars]
+        assert times == sorted(set(times))
+        assert times[-2:] == [(t0 + 10 * MIN_MS) // 1000, (t0 + 15 * MIN_MS) // 1000]
+        ten, fifteen = c._bars[-2], c._bars[-1]
+        assert (ten["open"], ten["high"], ten["low"], ten["close"]) == (110, 115, 109, 114.5)
+        assert (fifteen["open"], fifteen["high"], fifteen["close"]) == (115, 130, 118.5)
+        assert fifteen["volume"] == 4.0
+        stamps = c._source_df["timestamp"].tolist()
+        assert stamps == sorted(set(stamps))
+
+    def test_a_late_revision_rebuilds_only_its_bucket(self):
+        t0 = 1796893200 * 1000
+
+        def row(m, **change):
+            o = 100.0 + m
+            r = {
+                "timestamp": t0 + m * MIN_MS,
+                "open": o,
+                "high": o + 1,
+                "low": o - 1,
+                "close": o + 0.5,
+                "volume": 1.0,
+            }
+            r.update(change)
+            return r
+
+        c = Chart(display_timeframe="5m")
+        c.set_data(pd.DataFrame([row(m) for m in range(12)]))
+        c.stream_from_atk(row(12))
+        c.stream_from_atk(row(15))  # 09:15's candle began
+        c.stream_from_atk(row(12, high=140.0, close=139.0))  # 09:12's final, late
+        ten, fifteen = c._bars[-2], c._bars[-1]
+        assert (ten["high"], ten["close"]) == (140.0, 139.0)
+        assert (fifteen["open"], fifteen["high"]) == (115.0, 116.0)
+        assert c._source_df["timestamp"].tolist().count(t0 + 12 * MIN_MS) == 1
+
     def test_streaming_at_the_source_timeframe_is_untouched(self):
         c = Chart()
         c.set_data(_one_minute_frame(10))
