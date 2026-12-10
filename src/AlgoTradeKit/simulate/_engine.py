@@ -65,6 +65,7 @@ from ._orders import (
     SIDE_BUY,
     SIDE_SELL,
     STOP_RULES,
+    FromFill,
     OpenPosition,
     Order,
     OrderRefused,
@@ -102,6 +103,7 @@ from ._position_math import (
     make_closed_trade,
     money_text,
     order_fill_price,
+    plan_from,
     price_text,
     scenario_level_lots,
 )
@@ -216,7 +218,20 @@ class _PendingRecord:
         self.comment = order.comment
         self.contract = contract
 
-    def snapshot(self) -> PendingOrder:
+    def snapshot(
+        self, quote: tuple[float, float] | None = None, digits: int | None = None
+    ) -> PendingOrder:
+        """The order as it stands; a market order's stop and targets counted from
+        its fill (``FromFill``) where they would be at *quote*, the last tick's
+        ``(bid, ask)``."""
+        stop, targets = self.stop_loss, self.targets
+        counted = isinstance(stop, FromFill) or any(isinstance(t.price, FromFill) for t in targets)
+        if counted and quote is not None:
+            buy = self.side == SIDE_BUY
+            try:
+                stop, targets = plan_from(buy, quote[1] if buy else quote[0], stop, targets, digits)
+            except OrderRefused:
+                pass  # a price under 0 at this tick: shown as given
         return PendingOrder(
             ticket=self.ticket,
             time=self.time,
@@ -224,8 +239,8 @@ class _PendingRecord:
             kind=self.kind,
             price=self.price,
             lots=self.lots,
-            stop_loss=self.stop_loss,
-            targets=self.targets,
+            stop_loss=stop,
+            targets=targets,
             stop_to_entry_after_tp1=self.stop_to_entry_after_tp1,
             stop_to_tp1_after_tp2=self.stop_to_tp1_after_tp2,
             expiry=self.expiry,
@@ -665,8 +680,12 @@ class SimulationStepper:
         share; the margin it needs, with its commission, must fit the free
         margin.  It fills at a later tick: a market order at the next one.
         Anything else raises ``OrderRefused`` with the reason in words.
+
+        A market order's stop and targets given as ``FromFill`` become prices on
+        the tick that fills it, counted from its fill; until then they are checked
+        (and its lots worked out) from the price it would fill at now.
         """
-        entry, lots, level_lots, contract = self._checked_order(order, at_ms, "place")
+        entry, lots, level_lots, contract, _, _ = self._checked_order(order, at_ms, "place")
         ticket = self.trade_id_seq
         self.trade_id_seq += 1
         self._orders[ticket] = _PendingRecord(ticket, int(at_ms), order, lots, level_lots, contract)
@@ -681,12 +700,15 @@ class SimulationStepper:
         ``commission`` (what its fill would lock and charge there), ``risk`` (the
         money its stop loses on those lots; 0 without a stop) and ``target_r``
         (each target's distance from the entry in R; ``None`` without a stop).
-        The same checks as ``place``, which raise ``OrderRefused``.
+        A market order's ``FromFill`` stop and targets count from that entry: the
+        money at risk and the R are the position's, wherever it fills.  The same
+        checks as ``place``, which raise ``OrderRefused``.
         """
-        entry, lots, level_lots, contract = self._checked_order(order, at_ms, "preview")
+        entry, lots, level_lots, contract, stop, targets = self._checked_order(
+            order, at_ms, "preview"
+        )
         margin = hand_margin(lots, entry, contract, self.config)
         commission, _ = hand_commission(lots, entry, contract, self.config)
-        stop = order.stop_loss
         distance = abs(entry - stop) if stop is not None else 0.0
         return {
             "entry": entry,
@@ -696,15 +718,17 @@ class SimulationStepper:
             "commission": commission,
             "risk": lots * contract * distance,
             "target_r": [
-                abs(t.price - entry) / distance if distance > 0 else None for t in order.targets
+                abs(t.price - entry) / distance if distance > 0 else None for t in targets
             ],
         }
 
     def _checked_order(
         self, order: Order, at_ms: int, name: str
-    ) -> tuple[float, float, tuple[float, ...], float]:
-        """``place``'s checks: the entry, the lots, each target's lots and the
-        contract size of *order* at *at_ms*, or ``OrderRefused``."""
+    ) -> tuple[float, float, tuple[float, ...], float, float | None, tuple[Target, ...]]:
+        """``place``'s checks: the entry, the lots, each target's lots, the
+        contract size, and the stop and targets as prices (a market order's
+        ``FromFill`` counted from the entry) of *order* at *at_ms*, or
+        ``OrderRefused``."""
         if not isinstance(order, Order):
             raise TypeError(f"{name}() takes an Order, got {order!r}.")
         self._hand_ready(at_ms)
@@ -714,17 +738,19 @@ class SimulationStepper:
         contract = hand_contract(config)
         if order.kind == ORDER_MARKET:
             entry = ask if buy else bid
-            check_stop_and_targets(buy, order.stop_loss, order.targets, *self._now_where(buy))
+            stop, targets = plan_from(buy, entry, order.stop_loss, order.targets, self.digits)
+            check_stop_and_targets(buy, stop, targets, *self._now_where(buy))
         else:
             check_order_price(order.side, order.kind, order.price, bid, ask, self.digits)
             entry = order.price
+            stop, targets = order.stop_loss, order.targets
             where = f"its price {price_text(entry, self.digits)}"
-            check_stop_and_targets(buy, order.stop_loss, order.targets, entry, where)
+            check_stop_and_targets(buy, stop, targets, entry, where)
             self._check_expiry(order.expiry, at_ms)
-        lots = hand_lots(order.size, entry, order.stop_loss, self.balance, config)
-        level_lots = hand_level_lots(order.targets, lots, config)
+        lots = hand_lots(order.size, entry, stop, self.balance, config)
+        level_lots = hand_level_lots(targets, lots, config)
         self._check_margin(lots, entry, contract)
-        return entry, lots, level_lots, contract
+        return entry, lots, level_lots, contract, stop, targets
 
     @property
     def last_quote(self) -> tuple[float, float] | None:
@@ -769,13 +795,23 @@ class SimulationStepper:
                 if new_price is None:
                     raise OrderRefused(f"#{ticket} is a {record.kind} order: it needs its price")
                 check_order_price(record.side, record.kind, new_price, bid, ask, self.digits)
+            market = record.kind == ORDER_MARKET
             if stop_loss is _KEEP:
                 new_stop = record.stop_loss
+            elif market and isinstance(stop_loss, FromFill):
+                if stop_loss.r is not None:
+                    raise OrderRefused("A stop counts from the fill by a distance, not in R")
+                new_stop = stop_loss
             else:
                 new_stop = _price_or_none(stop_loss, "The stop loss")
-            new_targets = record.targets if targets is _KEEP else self._targets(targets)
-            if record.kind == ORDER_MARKET:
-                check_stop_and_targets(buy, new_stop, new_targets, *self._now_where(buy))
+            new_targets = (
+                record.targets if targets is _KEEP else self._targets(targets, from_fill=market)
+            )
+            if market:
+                stop_now, targets_now = plan_from(
+                    buy, ask if buy else bid, new_stop, new_targets, self.digits
+                )
+                check_stop_and_targets(buy, stop_now, targets_now, *self._now_where(buy))
             else:
                 where = f"its price {price_text(new_price, self.digits)}"
                 check_stop_and_targets(buy, new_stop, new_targets, new_price, where)
@@ -813,6 +849,8 @@ class SimulationStepper:
         hit = pos.last_rr_hit
         if stop_loss is _KEEP:
             new_stop = pos.stop_loss
+        elif isinstance(stop_loss, FromFill):
+            raise OrderRefused(f"#{ticket} is a position: its stop is a price, it has filled")
         else:
             new_stop = _price_or_none(stop_loss, "The stop loss")
         if hand is not None:
@@ -949,7 +987,9 @@ class SimulationStepper:
     @property
     def orders(self) -> list[PendingOrder]:
         """The pending hand orders, by ticket."""
-        return [self._orders[t].snapshot() for t in sorted(self._orders)]
+        return [
+            self._orders[t].snapshot(self.last_quote, self.digits) for t in sorted(self._orders)
+        ]
 
     @property
     def positions(self) -> list[OpenPosition]:
@@ -1080,9 +1120,17 @@ class SimulationStepper:
         self, record: _PendingRecord, fill: float, ts: int, wallet: float, bid: float, spread: float
     ) -> float:
         """Open the position *record* fills at *fill*; cancel it when its margin
-        no longer fits the free margin.  Returns the wallet."""
+        no longer fits the free margin.  A market order's ``FromFill`` stop and
+        targets become prices here, counted from *fill*.  Returns the wallet."""
         config = self.config
         lots, contract = record.lots, record.contract
+        try:
+            stop, targets = plan_from(
+                record.side == SIDE_BUY, fill, record.stop_loss, record.targets, self.digits
+            )
+        except OrderRefused as refused:  # a price under 0 at this fill
+            self._event(record.ticket, ts, "cancelled", fill, lots, str(refused))
+            return wallet
         margin = hand_margin(lots, fill, contract, config)
         commission, exit_rate = hand_commission(lots, fill, contract, config)
         free = wallet + sum(
@@ -1101,8 +1149,8 @@ class SimulationStepper:
             ts,
             lots,
             contract,
-            record.stop_loss,
-            record.targets,
+            stop,
+            targets,
             list(record.level_lots),
             (record.stop_to_entry_after_tp1, record.stop_to_tp1_after_tp2, None),
             exit_rate,
@@ -1239,13 +1287,19 @@ class SimulationStepper:
         )
 
     @staticmethod
-    def _targets(targets) -> tuple[Target, ...]:
+    def _targets(targets, *, from_fill: bool = False) -> tuple[Target, ...]:
+        """Targets given by hand; ``FromFill`` ones only where *from_fill* (a market
+        order's, before it fills)."""
         out = tuple(targets or ())
         if len(out) > MAX_TARGETS:
             raise OrderRefused(f"A position takes at most {MAX_TARGETS} targets")
         for target in out:
             if not isinstance(target, Target):
                 raise OrderRefused(f"Targets must be Target values, got {target!r}")
+            if not from_fill and isinstance(target.price, FromFill):
+                raise OrderRefused(
+                    "Only a market order's targets count from its fill: give this one a price"
+                )
         return out
 
     def _open_position(self, ticket: int) -> _InternalPosition:
