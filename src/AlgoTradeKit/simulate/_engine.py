@@ -63,6 +63,8 @@ from ._orders import (
     MAX_TARGETS,
     ORDER_MARKET,
     SIDE_BUY,
+    SIDE_SELL,
+    STOP_RULES,
     OpenPosition,
     Order,
     OrderRefused,
@@ -101,6 +103,7 @@ from ._position_math import (
     money_text,
     order_fill_price,
     price_text,
+    scenario_level_lots,
 )
 from ._report import SimulateReport, build_report
 
@@ -885,6 +888,64 @@ class SimulationStepper:
             raise OrderRefused(f"#{ticket} is a position: close it")
         self._event(ticket, self._last_ts, "cancelled", record.price, record.lots, "by hand")
 
+    def enter(
+        self,
+        ticket: int,
+        side: str,
+        price: float,
+        lots: float,
+        at_ms: int,
+        *,
+        stop_loss: float | None = None,
+        targets: tuple[Target, ...] = (),
+        stops_after: tuple[str | None, ...] = (),
+        kind: str = ORDER_MARKET,
+        comment: str = "",
+    ) -> None:
+        """
+        Open a position as a fill that is known already (v1.4.0: a manual
+        backtest's what-if opens each trade where it filled, and manages it
+        another way).
+
+        *ticket*, *side*, *price* and *lots* are the fill's, *at_ms* its tick: the
+        last one stepped.  Nothing is checked and the margin never refuses it — the
+        entry happened; its margin and commission are a fill's (``hand_margin``,
+        ``hand_commission``).  Each of *targets* closes its share of *lots*
+        (``scenario_level_lots``: rounded down to the lot step, nothing under the
+        minimum, all of it where less than the minimum would be left), the last one
+        what is left.  *stops_after* says what the stop does once each target is
+        reached: ``"entry"``, ``"previous"`` (to the target before it) or ``None``
+        (it stays).  The stop and the targets are walked from the next tick.
+        """
+        at = self._hand_ready(at_ms)
+        if side not in (SIDE_BUY, SIDE_SELL):
+            raise ValueError(f"enter(): side must be 'buy' or 'sell', got {side!r}.")
+        if ticket in self._orders or any(p.trade_id == ticket for p in self.open_positions):
+            raise ValueError(f"enter(): #{ticket} is open already.")
+        price, lots = float(price), float(lots)
+        if not price > 0 or not lots > 0:
+            raise ValueError(f"enter(): a fill of {lots!r} lots at {price!r}.")
+        targets = self._targets(targets)
+        rules = tuple(stops_after)
+        if len(rules) > len(targets) or any(rule not in STOP_RULES for rule in rules):
+            raise ValueError(
+                f"enter(): stops_after holds one of {STOP_RULES} per target, got {rules!r}."
+            )
+        rules += (None,) * (len(targets) - len(rules))
+        config = self.config
+        contract = hand_contract(config)
+        margin = hand_margin(lots, price, contract, config)
+        commission, exit_rate = hand_commission(lots, price, contract, config)
+        level_lots = scenario_level_lots([t.share for t in targets], lots, config)
+        stop = _price_or_none(stop_loss, "The stop loss")
+        pos = self._hand_position(
+            ticket, side, kind, price, at, lots, contract, stop, targets, level_lots,
+            (False, False, rules), exit_rate, comment, margin, commission,
+        )  # fmt: skip
+        self.open_positions.append(pos)
+        self.wallet -= margin + commission
+        self.trade_id_seq = max(self.trade_id_seq, ticket + 1)
+
     @property
     def orders(self) -> list[PendingOrder]:
         """The pending hand orders, by ticket."""
@@ -1032,16 +1093,56 @@ class SimulationStepper:
             reason = self._margin_text(margin + commission, free)
             self._event(record.ticket, ts, "cancelled", fill, lots, reason)
             return wallet
-        stop = record.stop_loss
+        pos = self._hand_position(
+            record.ticket,
+            record.side,
+            record.kind,
+            fill,
+            ts,
+            lots,
+            contract,
+            record.stop_loss,
+            record.targets,
+            list(record.level_lots),
+            (record.stop_to_entry_after_tp1, record.stop_to_tp1_after_tp2, None),
+            exit_rate,
+            record.comment,
+            margin,
+            commission,
+        )
+        self.open_positions.append(pos)
+        self._event(record.ticket, ts, "filled", fill, lots)
+        return wallet - margin - commission
+
+    def _hand_position(
+        self,
+        ticket: int,
+        side: str,
+        kind: str,
+        fill: float,
+        ts: int,
+        lots: float,
+        contract: float,
+        stop: float | None,
+        targets: tuple[Target, ...],
+        level_lots: list,
+        rules: tuple,
+        exit_rate: float | None,
+        comment: str,
+        margin: float,
+        commission: float,
+    ) -> _InternalPosition:
+        """A hand position filled at *fill* on the tick *ts* (an order's fill, or a
+        what-if's entry).  *rules* is ``(stop_to_entry_after_tp1,
+        stop_to_tp1_after_tp2, stops_after)``."""
         risk = lots * contract * abs(fill - stop) if stop is not None else 0.0
-        metadata = {"order": record.kind}
-        if record.comment:
-            metadata["comment"] = record.comment
-        targets = record.targets
+        metadata = {"order": kind}
+        if comment:
+            metadata["comment"] = comment
         pos = _InternalPosition(
-            trade_id=record.ticket,
+            trade_id=ticket,
             symbol=self._symbol,
-            direction="long" if record.side == SIDE_BUY else "short",
+            direction="long" if side == SIDE_BUY else "short",
             entry_price=fill,
             raw_entry_price=fill,
             stop_loss=stop if stop is not None else fill,
@@ -1060,21 +1161,21 @@ class SimulationStepper:
             pos.initial_stop_loss = None
             pos.sl_distance = 0.0
         pos.pnl_per_price_unit = lots * contract
+        to_entry, to_tp1, stops_after = rules
         pos.hand = _HandPlan(
-            record.kind,
+            kind,
             targets,
-            list(record.level_lots),
-            record.stop_to_entry_after_tp1,
-            record.stop_to_tp1_after_tp2,
+            level_lots,
+            to_entry,
+            to_tp1,
             lots,
             contract,
             exit_rate,
-            record.comment,
+            comment,
+            stops_after,
         )
         pos.sl_history.append({"time": ts, "sl": stop, "next_tp": pos.next_tp})
-        self.open_positions.append(pos)
-        self._event(record.ticket, ts, "filled", fill, lots)
-        return wallet - margin - commission
+        return pos
 
     # -- helpers -------------------------------------------------------
 
