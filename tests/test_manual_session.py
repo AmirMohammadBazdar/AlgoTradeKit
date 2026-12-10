@@ -27,6 +27,7 @@ from AlgoTradeKit.simulate import (
     CLOSE_REASON_HAND_PARTIAL,
     CLOSE_REASON_TP,
     CLOSE_REASON_TP_PARTIAL,
+    FromFill,
     Order,
     OrderRefused,
     Size,
@@ -152,6 +153,33 @@ class TestASession:
         assert session.place(_buy(lots=0.10)) == 2
         reopened = ManualSession.load(session.path)
         assert _state(reopened) == _state(session)
+
+    def test_q76_a_market_orders_stop_and_targets_count_from_its_fill(self, tmp_path):
+        """QUESTIONS-PART-7.md Q7.6 (a): a market buy placed with its stop 2.00 from the
+        fill, TP1 at 2R and TP2 6.00 from it has them from the tick that fills it; the
+        journal keeps them as given, the account made again is the same, and the what-if
+        has the plan as it filled."""
+        session = _create(tmp_path)
+        session.advance(_at("14:07") - 1)
+        targets = (Target(FromFill(r=2), 0.5), Target(FromFill(6.0)))
+        assert session.place(_buy(stop_loss=FromFill(2.0), targets=targets)) == 1
+        session.advance(_at("14:07"))  # the next tick: it fills there
+        [pos] = session.positions
+        price = pos.price
+        assert pos.stop_loss == round(price - 2.0, 2)
+        assert [t.price for t in pos.targets] == [round(price + 4.0, 2), round(price + 6.0, 2)]
+        assert pos.risk == pytest.approx(40.0)
+        [place] = [r for r in _journal(session) if r.get("action") == "place"]
+        assert place["order"]["stop_loss"] == {"from_fill": 2.0}
+        assert place["order"]["targets"] == [[{"r": 2.0}, 0.5], [{"from_fill": 6.0}, 1.0]]
+        session.save()
+        assert _state(ManualSession.load(session.path)) == _state(session)
+        [trade] = session._what_if_trades()
+        assert (trade.price, trade.stop_loss, trade.targets) == (
+            price,
+            pos.stop_loss,
+            tuple(t.price for t in pos.targets),
+        )
 
     def test_going_back_is_to_an_earlier_time(self, tmp_path):
         session = _create(tmp_path)
