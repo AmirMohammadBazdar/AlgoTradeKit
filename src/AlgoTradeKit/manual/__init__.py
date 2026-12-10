@@ -24,6 +24,12 @@ The account runs on the library's engine, ``simulate.SimulationStepper``, under
 MetaTrader's rules: the orders are ``simulate.Order`` with a ``simulate.Size``
 and ``simulate.Target`` values.
 
+The what-if replays the same trades managed other ways: ``session.what_if("All at
+TP1")`` — a ready-made scenario, or one kept on the report page, by name — or
+``session.what_if(Scenario("Thirds", (Exit("tp1", 1 / 3, stop="entry"),
+Exit("tp2", 1 / 3, stop="previous"), Exit(3.0))))``.  Each trade keeps its entry
+and its plan; the scenario's exits and stop rules manage it.
+
 ``manual`` uses ``broker``, ``data``, ``simulate``, ``strategy``, ``visual`` and
 ``report``; nothing in the library imports it but the package's own lazy
 ``from AlgoTradeKit import ManualBacktest``.  ``ManualBacktest`` loads with its
@@ -31,8 +37,9 @@ first use: ``from AlgoTradeKit.manual import ManualSession`` loads no web server
 """
 
 from ._session import ManualSession
+from ._whatif import Exit, Scenario
 
-__all__ = ["ManualBacktest", "ManualSession"]
+__all__ = ["Exit", "ManualBacktest", "ManualSession", "Scenario"]
 
 
 def __getattr__(name: str):
