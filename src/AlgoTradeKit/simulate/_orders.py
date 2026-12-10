@@ -91,18 +91,45 @@ class Size:
 
 
 @dataclass(frozen=True)
+class FromFill:
+    """
+    A market order's stop or target counted from where it fills (v1.4.0): it
+    becomes a price on the tick that fills the order, so the position has the
+    distance asked for whatever that tick's price is.  ``distance`` is in price
+    units (200 points of XAUUSD, whose point is 0.01, are ``2.0``): a buy's stop
+    that far under its fill and its targets over it, a sell's the other way.  A
+    target may give ``r`` instead: that many times its stop's distance from the
+    fill.  Before the fill — the checks, the lots, a preview, the pending order —
+    it counts from the price the order would fill at now.
+    """
+
+    distance: float | None = None
+    r: float | None = None
+
+    def __post_init__(self) -> None:
+        if (self.distance is None) == (self.r is None):
+            raise ValueError("FromFill takes a distance or an r: one of them.")
+        if self.distance is not None:
+            object.__setattr__(self, "distance", _positive(self.distance, "FromFill.distance"))
+        else:
+            object.__setattr__(self, "r", _positive(self.r, "FromFill.r"))
+
+
+@dataclass(frozen=True)
 class Target:
     """
     One of a position's targets (v1.4.0): its price, and the share of the
     position's lots — as it opened — that it closes, from 0 to 1.  The last
-    target closes whatever is left, whatever its share.
+    target closes whatever is left, whatever its share.  A market order's target
+    may be a ``FromFill`` instead of a price: it becomes one when the order fills.
     """
 
-    price: float
+    price: float | FromFill
     share: float = 1.0
 
     def __post_init__(self) -> None:
-        object.__setattr__(self, "price", _positive(self.price, "Target.price"))
+        if not isinstance(self.price, FromFill):
+            object.__setattr__(self, "price", _positive(self.price, "Target.price"))
         share = _positive(self.share, "Target.share")
         if share > 1.0:
             raise ValueError(f"Target.share must be at most 1, got {self.share!r}.")
@@ -128,13 +155,15 @@ class Order:
         The limit or stop price; ``None`` for a market order.
     size : Size
         Lots, a risk or a value.
-    stop_loss : float | None
+    stop_loss : float | FromFill | None
         The stop: a buy's is reached by the bid, a sell's by the ask.  It fills at
-        the price of the tick that reaches it (a gap fills worse).
+        the price of the tick that reaches it (a gap fills worse).  A market
+        order's may be a ``FromFill`` distance: a price once it fills.
     targets : tuple[Target, ...]
         Up to three, in order away from the price: each closes its share, the
         last closes what is left.  A target fills at the price of the tick that
-        reaches it: its own price, or better.
+        reaches it: its own price, or better.  A market order's may be
+        ``FromFill`` distances or R (R needs a stop).
     stop_to_entry_after_tp1, stop_to_tp1_after_tp2 : bool
         After TP1, move the stop to the entry; after TP2, to TP1.  A stop already
         further on is not moved back.
@@ -150,7 +179,7 @@ class Order:
     kind: str
     price: float | None = None
     size: Size
-    stop_loss: float | None = None
+    stop_loss: float | FromFill | None = None
     targets: tuple[Target, ...] = ()
     stop_to_entry_after_tp1: bool = False
     stop_to_tp1_after_tp2: bool = False
@@ -171,7 +200,10 @@ class Order:
             object.__setattr__(self, "price", _positive(self.price, "Order.price"))
         if not isinstance(self.size, Size):
             raise ValueError(f"Order.size must be a Size, got {self.size!r}.")
-        if self.stop_loss is not None:
+        if isinstance(self.stop_loss, FromFill):
+            if self.stop_loss.r is not None:
+                raise ValueError("A stop counts from the fill by a distance, not in R.")
+        elif self.stop_loss is not None:
             object.__setattr__(self, "stop_loss", _positive(self.stop_loss, "Order.stop_loss"))
         targets = tuple(self.targets)
         if len(targets) > MAX_TARGETS:
@@ -180,6 +212,14 @@ class Order:
             if not isinstance(target, Target):
                 raise ValueError(f"Order.targets must hold Target values, got {target!r}.")
         object.__setattr__(self, "targets", targets)
+        counted = [t.price for t in targets if isinstance(t.price, FromFill)]
+        if self.kind != ORDER_MARKET and (counted or isinstance(self.stop_loss, FromFill)):
+            raise ValueError(
+                "Only a market order's stop and targets count from its fill: a limit or a "
+                "stop order's are prices, counted from its own price."
+            )
+        if self.stop_loss is None and any(c.r is not None for c in counted):
+            raise ValueError("A target in R needs a stop loss.")
         if self.expiry is not None:
             if isinstance(self.expiry, bool) or not isinstance(self.expiry, numbers.Integral):
                 raise ValueError(f"Order.expiry must be a time in ms, got {self.expiry!r}.")
