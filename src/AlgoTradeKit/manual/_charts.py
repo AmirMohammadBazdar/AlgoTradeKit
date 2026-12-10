@@ -197,6 +197,10 @@ class ChartFeed:
         self.strategy_shown: dict[str, dict] = {}
         self.markers_shown: list[dict] = []
         self.strategy_count: tuple | None = None
+        # The what-if (Part 9): the scenario's trades this chart shows, by ticket —
+        # the drawings of each, and what they were drawn from
+        self.whatif_ids: dict[int, list[str]] = {}
+        self.whatif_drawn: dict[int, Any] = {}
         self._origin = 0
         self._closed_n = 0  # the 1m candles folded so far
         self._tail: dict | None = None  # the last bar as the closed 1m candles make it
