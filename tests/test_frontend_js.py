@@ -5268,3 +5268,249 @@ out.sent = ctx.__sent.slice();
         {"type": "strategy", "name": "XAUUSD 2026-11-03 to 2026-11-05", "on": False},
         {"type": "strategy", "name": "BTCUSDT 2026-12-06 10-13 UTC", "on": True},
     ]
+
+
+# ---------------------------------------------------------------------------
+# v1.4.0 Part 9 — what if: the report page's section, the replay bar's selector
+# ---------------------------------------------------------------------------
+# The report page of a manual backtest gets a «whatif» message after the report:
+# a row per scenario, each trade's R in each.  With the key it sends a trade's
+# edited plan, a scenario of one's own, a ready-made one's switch.  Q6.1's buy:
+# +$60.00 as traded, +$40.00 all at TP1, +$80.00 all at TP2.
+
+_REPORT_SOCKET = """
+ctx.__sockets = [];
+ctx.WebSocket = function (url) {
+  const s = {url, readyState: 1, sent: [], send(m) { this.sent.push(JSON.parse(m)); },
+             close() {}};
+  ctx.__sockets.push(s);
+  return s;
+};
+ctx.__confirms = [];
+ctx.confirm = text => { ctx.__confirms.push(text); return true; };
+ctx.location.pathname = '/s/ab12cd34/report/';
+ctx.location.search = '?key=k';
+"""
+
+_WHATIF = {
+    "type": "whatif",
+    "clock": 1_793_718_059_999,
+    "currency": "USD",
+    "digits": 2,
+    "balance": 10_000,
+    "working": False,
+    "shown": None,
+    "own_max": 8,
+    "scenarios": [
+        {"id": "traded", "name": "As traded", "ready": True, "keep": None, "exits": None,
+         "state": "done", "trades": 1, "open": 0, "win_rate": 100.0, "net": 60.0,
+         "dd_peak": 0.0, "dd_peak_amount": 0.0, "dd_start": 0.0, "dd_start_amount": 0.0,
+         "profit_factor": None, "avg_r": 1.5,
+         "curve": [[1_793_714_340_000, 10_000.0], [1_793_715_208_920, 10_060.0]]},
+        {"id": "tp1", "name": "All at TP1", "ready": True, "keep": False,
+         "exits": [["tp1", 1.0, None]], "state": "done", "trades": 1, "open": 0,
+         "win_rate": 100.0, "net": 40.0, "dd_peak": 0.0, "dd_peak_amount": 0.0,
+         "dd_start": 0.0, "dd_start_amount": 0.0, "profit_factor": None, "avg_r": 1.0,
+         "curve": [[1_793_714_340_000, 10_000.0], [1_793_714_905_401, 10_040.0]]},
+        {"id": "u1", "name": "Thirds", "ready": False, "keep": False,
+         "exits": [["tp1", 0.3333, "entry"], ["tp2", 0.3333, "previous"], [3.0, 1.0, None]],
+         "state": "working"},
+    ],
+    "trades": [
+        {"ticket": 1, "time": 1_793_714_820_000, "side": "buy", "lots": 0.2, "entry": 3899.31,
+         "stop_loss": 3897.31, "targets": [3901.31, 3903.31], "edited": False,
+         "filled": {"stop_loss": 3897.31, "targets": [3901.31, 3903.31]},
+         "cells": {"traded": {"r": 1.5, "net": 60.0, "open": False},
+                   "tp1": {"r": 1.0, "net": 40.0, "open": False}}},
+    ],
+}  # fmt: skip
+
+
+def _report_whatif(body: str, *, edit: bool = True) -> dict:
+    """The report page fed its report and *_WHATIF* through its socket, then *body*."""
+    from AlgoTradeKit.report import build_report_payload
+    from AlgoTradeKit.simulate._config import SimulateConfig
+    from AlgoTradeKit.simulate._report import build_report
+
+    report = build_report([], [], [], SimulateConfig(symbol="XAUUSD"))
+    first = json.dumps({"type": "report_data", **build_report_payload(report)})
+    script = _filled(
+        """
+const sock = ctx.__sockets[0];
+const tell = msg => sock.onmessage({data: JSON.stringify(msg)});
+const sent = () => sock.sent.splice(0);
+sock.onmessage({data: $FIRST});
+tell({type: 'access', edit: $EDIT});
+tell($WHATIF);
+const text = el => el ? el.textContent : null;
+const row = id => ev('wiRows')[id];
+const cells = id => row(id).children.map(td => td.textContent);
+""",
+        FIRST=json.dumps(first),
+        EDIT="true" if edit else "false",
+        WHATIF=json.dumps(_WHATIF),
+    )
+    return _run(REPORT_HTML, script + body, extra_globals=_REPORT_SOCKET)
+
+
+def test_the_report_opens_its_socket_with_its_key():
+    result = _report_whatif("out.url = sock.url;")
+    assert result["url"] == "ws://vps.example:9100/s/ab12cd34/report/ws?key=k"
+
+
+def test_the_report_shows_a_backtests_what_if():
+    result = _report_whatif("""
+out.shown = document.getElementById('sec-whatif').style.display;
+out.ids = Object.keys(ev('wiRows'));
+out.traded = cells('traded');
+out.tp1 = cells('tp1');
+out.thirds = cells('u1');
+out.keep = [!!row('traded')._keep, row('tp1')._keep.checked, !!row('u1')._edit];
+out.head = document.getElementById('wi-trades-head').children[0].children.map(th => th.textContent);
+const trade = document.getElementById('wi-trades-body').children[0];
+out.trade = trade.children.slice(4).map(td => td.textContent);
+out.plan = ['1:sl', '1:tp1', '1:tp2', '1:tp3'].map(k => ev('wiInputs')[k].value);
+out.datasets = ev('wiChart') !== null;
+""")
+    assert result["topLevelError"] is None
+    assert result["shown"] == "block"
+    assert result["ids"] == ["traded", "tp1", "u1"]
+    assert result["traded"] == [
+        "As tradedthe trades as you managed them", "1", "100.0%", "+$60.00", "0.00%", "0.00%",
+        "—", "+1.50R", "",
+    ]  # fmt: skip
+    assert result["tp1"][:8] == [
+        "All at TP1all at TP1", "1", "100.0%", "+$40.00", "0.00%", "0.00%", "—", "+1.00R",
+    ]  # fmt: skip
+    assert result["tp1"][8] == " Keep my hand closes"
+    assert result["thirds"][0] == (
+        "Thirds33.3 % at TP1, stop to entry · 33.3 % at TP2, stop to exit 1 · the rest at 3R"
+    )
+    assert result["thirds"][1:8] == ["…"] * 7  # still worked out
+    assert result["keep"] == [False, False, True]
+    assert result["head"] == ["#", "Time", "Side", "Lots", "Entry", "S/L", "TP1", "TP2", "TP3",
+                              "As traded", "All at TP1", "Thirds"]  # fmt: skip
+    assert result["trade"][0] == "3899.31"
+    assert result["trade"][5:] == ["+1.50R", "+1.00R", "…"]
+    assert result["plan"] == ["3897.31", "3901.31", "3903.31", ""]
+    assert result["datasets"] is True
+
+
+def test_the_report_sends_an_edited_plan_and_says_a_refusal():
+    result = _report_whatif("""
+sent();
+const inputs = ev('wiInputs');
+inputs['1:tp2'].value = '3905.31';
+inputs['1:tp2'].onchange();
+out.sent = sent();
+tell({type: 'refused', id: out.sent[0].id, text: 'TP2 must be above TP1'});
+out.status = text(document.getElementById('wi-status'));
+inputs['1:sl'].value = '';
+inputs['1:sl'].onchange();
+out.nostop = sent();
+""")
+    assert result["topLevelError"] is None
+    assert result["sent"] == [{"type": "whatif_plan", "ticket": 1, "stop_loss": 3897.31,
+                               "targets": [3901.31, 3905.31], "id": 1}]  # fmt: skip
+    assert result["status"] == "#1: TP2 must be above TP1"
+    assert result["nostop"][0]["stop_loss"] is None
+
+
+def test_the_report_sends_a_scenario_of_ones_own_from_its_dialog():
+    result = _report_whatif("""
+sent();
+ev('wiOpenScenario')(null);
+out.open = document.getElementById('wi-veil')._cls.has('open');
+const dlg = ev('wiDlg');
+dlg.name.value = 'Thirds';
+dlg.count.value = '3';
+dlg.count.onchange();
+const [a, b, c] = dlg.exits;
+a.at.value = 'tp1'; a.share.value = '33.3'; a.stop.value = 'entry';
+b.at.value = 'tp2'; b.share.value = '33.3'; b.stop.value = 'previous';
+c.at.value = 'r'; c.at.onchange(); c.r.value = '25';
+dlg.save.onclick();
+out.err = text(document.getElementById('wi-dlg-err'));
+out.none = sent();
+out.lastShare = c.share.style.display;
+c.r.value = '3';
+dlg.save.onclick();
+out.sent = sent();
+tell({type: 'done', about: 'whatif_scenario', id: out.sent[0].id});
+out.closed = !document.getElementById('wi-veil')._cls.has('open');
+ev('wiDelete')('u1');
+out.asked = ctx.__confirms;
+out.deleted = sent();
+""")
+    assert result["topLevelError"] is None
+    assert result["open"] is True
+    assert result["err"] == "R must be from 0.1 to 20."
+    assert result["none"] == []
+    assert result["lastShare"] == "none"  # the last exit closes the rest
+    assert result["sent"] == [{
+        "type": "whatif_scenario", "scenario_id": None,
+        "scenario": {"name": "Thirds", "exits": [["tp1", 0.333, "entry"],
+                                                 ["tp2", 0.333, "previous"], [3, 1, None]],
+                     "keep": False},
+        "id": 1,
+    }]  # fmt: skip
+    assert result["closed"] is True
+    assert result["asked"] == ["Delete «Thirds»?"]
+    assert result["deleted"] == [{"type": "whatif_delete", "scenario_id": "u1", "id": 2}]
+
+
+def test_a_report_without_the_key_shows_the_what_if_and_changes_nothing():
+    result = _report_whatif(
+        """
+sent();
+out.inputs = Object.keys(ev('wiInputs')).length;
+const trade = document.getElementById('wi-trades-body').children[0];
+out.stop = trade.children[5].textContent;
+ev('wiOpenScenario')(null);
+out.status = text(document.getElementById('wi-status'));
+out.open = document.getElementById('wi-veil')._cls.has('open');
+row('tp1')._keep.checked = true;
+row('tp1')._keep.onchange();
+out.keep = row('tp1')._keep.checked;
+out.sent = sent();
+out.looker = document.body._cls.has('looker');
+""",
+        edit=False,
+    )
+    assert result["topLevelError"] is None
+    assert result["inputs"] == 0 and result["stop"] == "3897.31"
+    assert result["status"] == "This page only looks: open it with its key."
+    assert result["open"] is False and result["keep"] is False
+    assert result["sent"] == [] and result["looker"] is True
+
+
+def test_the_replay_bar_lists_the_scenarios_and_shows_one_on_the_charts():
+    result = _manual("""
+const options = [['traded', 'As traded'], ['tp1', 'All at TP1'], ['u1', 'Thirds']];
+out.before = document.getElementById('mb-whatif-label')._cls.has('on');
+tell(Object.assign({}, STATE, {whatif: {options, shown: null}}));
+const sel = document.getElementById('mb-whatif');
+out.label = document.getElementById('mb-whatif-label')._cls.has('on');
+out.options = sel.children.map(o => [o.value, o.textContent]);
+out.value = sel.value;
+sent();
+ev('manualWhatIf')('tp1');
+ev('manualWhatIf')('');
+out.sent = sent();
+tell(Object.assign({}, STATE, {whatif: {options, shown: 'u1'}}));
+out.shown = sel.value;
+tell({type: 'access', edit: false});
+ev('manualWhatIf')('tp1');
+out.looker = [sent(), text('mb-status')];
+""")
+    assert result["topLevelError"] is None
+    assert (result["before"], result["label"]) == (False, True)
+    assert result["options"] == [["", "off"], ["traded", "As traded"], ["tp1", "All at TP1"],
+                                 ["u1", "Thirds"]]  # fmt: skip
+    assert result["value"] == ""
+    assert result["sent"] == [
+        {"type": "whatif_show", "scenario": "tp1"},
+        {"type": "whatif_show", "scenario": None},
+    ]
+    assert result["shown"] == "u1"
+    assert result["looker"] == [[], "This page only looks: open it with its key."]
