@@ -35,7 +35,7 @@ from AlgoTradeKit.manual._trading import (
     reason_text,
     trade_lines,
 )
-from AlgoTradeKit.simulate import OrderRefused, Target
+from AlgoTradeKit.simulate import FromFill, OrderRefused, Target
 
 
 @pytest.fixture(autouse=True)
@@ -209,6 +209,36 @@ class TestTheTicket:
             (2, "stop", 0.2),
             (3, "market", 0.1),
         ]
+        for socket_ in (page, panel):
+            socket_.close()
+
+    def test_a_market_orders_points_and_r_count_from_its_fill(self, make):
+        """Q7.6 (a): the ticket sends a market order's stop and targets typed in points or
+        R as distances from its fill; the position has them from the tick that filled
+        it, and the journal says them as given."""
+        backtest, bid, panel, page = _opened(make)
+        _at_14(page)
+        session = backtest._open[bid].session
+        market = _order(
+            kind="market",
+            price=None,
+            stop_loss={"from_fill": 2.0},
+            targets=[[{"r": 2}, 0.5], [{"from_fill": 6.0}, 1.0]],
+        )
+        assert _ask(page, 1, type="place", order=market)["ticket"] == 1
+        state = page.state(lambda m: any(p["ticket"] == 1 for p in m["positions"]))
+        position = next(p for p in state["positions"] if p["ticket"] == 1)
+        price = position["price"]
+        assert position["stop_loss"] == round(price - 2.0, 2)
+        assert position["targets"] == [[round(price + 4.0, 2), 0.5], [round(price + 6.0, 2), 1.0]]
+        assert position["r"] == pytest.approx(position["profit"] / 40.0)
+        [place] = [a for a in _actions(session) if a["action"] == "place"]
+        assert place["order"]["stop_loss"] == {"from_fill": 2.0}
+        assert place["order"]["targets"] == [[{"r": 2.0}, 0.5], [{"from_fill": 6.0}, 1.0]]
+        texts = [r["text"] for r in journal_rows(_journal(session), 2, "USD")]
+        assert (
+            "#1 buy market 0.2 · S/L 2.00 from the fill · TP1 2R (50 %) · TP2 6.00 from the fill"
+        ) in texts
         for socket_ in (page, panel):
             socket_.close()
 
@@ -439,6 +469,27 @@ class TestTheHelpers:
             with pytest.raises(OrderRefused) as caught:
                 order_from(bad)
             assert str(caught.value) == text
+
+    def test_a_market_orders_distances_from_its_fill_are_read_as_such(self):
+        market = dict(kind="market", price=None)
+        order = order_from(
+            _order(**market, stop_loss={"from_fill": 2}, targets=[[{"r": 2}, 0.5], [3910.0, 1.0]])
+        )
+        assert order.stop_loss == FromFill(2.0)
+        assert order.targets == (Target(FromFill(r=2.0), 0.5), Target(3910.0, 1.0))
+        for bad, text in (
+            (_order(**market, stop_loss={"from_fill": 0}), "The stop loss must be above 0."),
+            (
+                _order(**market, stop_loss={"points": 200}),
+                "The stop loss: a price, a distance from the fill, or an R.",
+            ),
+            (_order(**market, targets=[[{"r": "2"}, 1.0]]), "A target: give a number."),
+        ):
+            with pytest.raises(OrderRefused) as caught:
+                order_from(bad)
+            assert str(caught.value) == text
+        with pytest.raises(ValueError, match="^Only a market order's stop and targets count"):
+            order_from(_order(stop_loss={"from_fill": 2.0}))  # a buy limit: from its price
 
     def test_a_dragged_target_of_a_position_keeps_the_ones_reached_out(self):
         position = type(
