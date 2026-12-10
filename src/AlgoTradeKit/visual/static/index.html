@@ -918,15 +918,18 @@ function setCanvasInteractive(on){
 // ═══════════════════════════════════════════════════════════════
 // v1.3.1: the crosshair follows the pointer (mode 0, Normal): its line and its label
 // sit at the price under it. The magnet (Shift, 🧲) snaps it: THE POINTER AND THE MAGNET.
+// v1.4.0: the empty candles after the newest when the chart goes to it (the user:
+// «you shgould open the chgart with 10 candle space by default»)
+const ROOM=10;
 const DARK={layout:{background:{color:'#0d1117'},textColor:'#8b949e'},
   grid:{vertLines:{color:'#1c2333'},horzLines:{color:'#1c2333'}},
   crosshair:{mode:0,vertLine:{color:'#58a6ff44'},horzLine:{color:'#58a6ff44'}},
   rightPriceScale:{borderColor:'#30363d'},
-  timeScale:{borderColor:'#30363d',timeVisible:true,secondsVisible:false,rightOffset:8}};
+  timeScale:{borderColor:'#30363d',timeVisible:true,secondsVisible:false,rightOffset:ROOM}};
 const LIGHT={layout:{background:{color:'#ffffff'},textColor:'#57606a'},
   grid:{vertLines:{color:'#eaeef2'},horzLines:{color:'#eaeef2'}},
   crosshair:{mode:0},rightPriceScale:{borderColor:'#d0d7de'},
-  timeScale:{borderColor:'#d0d7de',timeVisible:true,secondsVisible:false,rightOffset:8}};
+  timeScale:{borderColor:'#d0d7de',timeVisible:true,secondsVisible:false,rightOffset:ROOM}};
 // The theme's options with this chart's colours in them, so every pane made
 // or restyled takes the background and the grid from the colours below.
 const tOpts=()=>{
@@ -1912,11 +1915,60 @@ function initMain(){
 }
 
 function setData(bars){
-  allBars=bars;
-  mainSeries.setData(bars);
-  if(volumeSeries) volumeSeries.setData(bars.map(volPoint));
-  document.getElementById('barcnt').textContent=bars.length+' bars';
+  allBars=candlesInOrder(bars);            // v1.4.0
+  mainSeries.setData(allBars);
+  if(volumeSeries) volumeSeries.setData(allBars.map(volPoint));
+  document.getElementById('barcnt').textContent=allBars.length+' bars';
   legendToNewest();                        // v1.3.1: the legend, until the pointer comes
+}
+
+// v1.4.0: lightweight-charts draws nothing from candles out of time order, and its
+// production build does not say why. A list out of order (a program's own frame) is
+// put in order. Of two candles with one time, the later in the list stays. The
+// browser's console names the first candle out of order.
+function candlesInOrder(bars){
+  let at = -1;
+  for(let i = 1; i < bars.length; i++) if(!(bars[i - 1].time < bars[i].time)){ at = i; break; }
+  if(at < 0) return bars;
+  console.warn(`chart: the candle at ${bars[at].time} came after the one at ${bars[at - 1].time}; `
+               + 'the candles were put in time order');
+  const byTime = new Map();
+  bars.forEach(b => byTime.set(b.time, b));
+  return [...byTime.values()].sort((a, b) => a.time - b.time);
+}
+
+// v1.4.0: a candle older than the newest goes to its place in allBars: over the
+// candle with its time, or between its neighbours. Returns its index and whether it
+// was added; null when it is older than the first candle of a full rolling window,
+// which would trim it at once (the server drops it too).
+function barToPlace(bar){
+  let lo = 0, hi = allBars.length;
+  while(lo < hi){
+    const mid = (lo + hi) >> 1;
+    if(allBars[mid].time < bar.time) lo = mid + 1; else hi = mid;
+  }
+  if(lo < allBars.length && allBars[lo].time === bar.time){
+    allBars[lo] = bar;
+    return {at: lo, added: false};
+  }
+  if(lo === 0 && candleCountLimit && allBars.length >= candleCountLimit) return null;
+  allBars.splice(lo, 0, bar);
+  return {at: lo, added: true};
+}
+
+// v1.4.0: the candles and the volume drawn again from allBars after a late candle;
+// lightweight-charts' update() draws only the newest. The view keeps the candles at
+// its right edge, as a live chart is watched: a candle added inside it, or before
+// it, pushes one out on the left. One added after it (the view scrolled back)
+// leaves it as it was.
+function redrawCandles(placed){
+  const scale = mainChart ? mainChart.timeScale() : null;
+  const view = scale ? scale.getVisibleLogicalRange() : null;
+  mainSeries.setData(allBars);
+  if(volumeSeries) volumeSeries.setData(allBars.map(volPoint));
+  if(!view) return;
+  const shift = placed.added && placed.at <= view.to ? 1 : 0;
+  try{ scale.setVisibleLogicalRange({from: view.from + shift, to: view.to + shift}); }catch{}
 }
 
 function streamBar(bar){
@@ -1925,16 +1977,24 @@ function streamBar(bar){
   // the feed's doing, not the pointer's: none of it reaches the page's other charts.
   // The candle is recorded first, so that the crosshair moved meanwhile reads it.
   _feedUpdate = true;
+  let late = null;
   try{
-    if(allBars.length&&allBars[allBars.length-1].time===bar.time) allBars[allBars.length-1]=bar;
-    else allBars.push(bar);
+    const n = allBars.length, last = n ? allBars[n - 1] : null;
+    if(last && last.time === bar.time) allBars[n - 1] = bar;
+    else if(!last || last.time < bar.time) allBars.push(bar);
+    // v1.4.0: an older candle goes to its place, as on the server. It is a feed's
+    // backfill, sent after the candle forming now.
+    else if(!(late = barToPlace(bar))) return;   // older than a full window's first
     // While replaying, a live candle must not be drawn: it belongs to a time
     // ahead of the cursor. It is still recorded, so leaving replay shows every
     // candle that arrived meanwhile. The rolling window waits too, because
     // trimming allBars underneath the cursor would invalidate what is on screen.
     if(!replay.active){
-      mainSeries.update(bar);
-      if(volumeSeries) volumeSeries.update(volPoint(bar));
+      if(late) redrawCandles(late);
+      else {
+        mainSeries.update(bar);
+        if(volumeSeries) volumeSeries.update(volPoint(bar));
+      }
     }
     if(!replay.active) enforceCandleLimit();   // rolling window (v1.0.0)
   }finally{ _feedUpdate = false; }
@@ -1943,8 +2003,14 @@ function streamBar(bar){
   const nowShown=wallParts(zones.display, Date.now());
   document.getElementById('lupd').textContent=`⟳ ${nowShown.hour}:${nowShown.minute}:${nowShown.second}`;
   // v1.3.1: the legend follows this candle when it shows it, or the newest when the
-  // pointer is not on a candle; the crosshair and its label stay with the pointer
-  if(!replay.active && (legendNewest || legendTime === bar.time)) showLegend(bar);
+  // pointer is not on a candle; the crosshair and its label stay with the pointer.
+  // v1.4.0: a late candle is not the newest.
+  if(replay.active) return;
+  if(late){
+    if(legendNewest) legendToNewest();
+    else if(legendTime === bar.time) showLegend(bar);
+  }
+  else if(legendNewest || legendTime === bar.time) showLegend(bar);
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -1969,7 +2035,9 @@ function drawingEndTime(d){
 
 function enforceCandleLimit(){
   if(!candleCountLimit || allBars.length<=candleCountLimit) return;
-  const vr = mainChart ? mainChart.timeScale().getVisibleRange() : null;
+  const scale = mainChart ? mainChart.timeScale() : null;
+  const view = scale ? scale.getVisibleLogicalRange() : null;
+  const cut = allBars.length - candleCountLimit;
 
   allBars = allBars.slice(-candleCountLimit);
   const cutoff = allBars[0].time;
@@ -1996,8 +2064,12 @@ function enforceCandleLimit(){
     }
   });
 
-  // Restore the visible time range (setData shifts logical indices)
-  if(vr && mainChart){ try{ mainChart.timeScale().setVisibleRange(vr); }catch{} }
+  // The same candles in view, and the room after the newest as the viewer left it:
+  // every index moved down by the candles cut (v1.4.0). Restoring the time range
+  // instead put the newest candle against the price axis on every new candle.
+  if(view && scale){
+    try{ scale.setVisibleLogicalRange({from: view.from - cut, to: view.to - cut}); }catch{}
+  }
   document.getElementById('barcnt').textContent=allBars.length+' bars';
   redrawAll();
 }
