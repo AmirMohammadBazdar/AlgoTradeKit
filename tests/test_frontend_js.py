@@ -16,6 +16,7 @@ import json
 import re
 import shutil
 import subprocess
+from html.parser import HTMLParser
 from pathlib import Path
 
 import pytest
@@ -4982,6 +4983,112 @@ out.said = text('mb-status');
     assert result["topLevelError"] is None
     assert result["sent"] == []
     assert result["said"] == "This page only looks: open it with its key."
+
+
+# The dock's divider (fixed 2026-12-10).  The charts above it are frames, and a frame
+# takes the pointer once it crosses into it: dragged up, the divider stopped at the first
+# chart, so the dock could only be made lower.  While it drags, the frames let the pointer
+# through, as they do for the charts' own dividers.
+
+_DOCK = """
+// a browser's document forgets a listener; the stub's could not
+document.removeEventListener = (type, fn) => {
+  const list = docListeners[type] || [];
+  if (list.includes(fn)) list.splice(list.indexOf(fn), 1);
+};
+const dock = document.getElementById('tdock');
+dock.getBoundingClientRect = () => ({left: 0, top: 560, width: 1200, height: 300});
+const frames = () => queryAll('iframe').map(f => f.style.pointerEvents);
+const stored = () => JSON.parse(ctx.__store['atk.manual.dock.v1'] || 'null');
+"""
+
+# the page reaches this browser's storage as `localStorage`, which is the window's
+_DOCK_STORAGE = _STORAGE + "ctx.localStorage = ctx.window.localStorage;\n"
+
+
+def test_the_docks_divider_drags_up_over_the_charts_and_down_over_the_dock():
+    result = _manual(
+        _DOCK + """
+out.first = dock.style.height;
+let prevented = false;
+ev('dockDragStart')({clientY: 560, preventDefault() { prevented = true; }});
+out.during = frames();
+fire('pointermove', document.body, {clientY: 360});     // up, the pointer over a chart
+out.up = [dock.style.height, stored()];
+fire('pointermove', document.body, {clientY: 660});     // down, over the dock
+out.down = [dock.style.height, stored()];
+fire('pointerup', document.body, {clientY: 660});
+out.after = frames();
+fire('pointermove', document.body, {clientY: 100});     // the drag is over
+out.over = dock.style.height;
+out.prevented = prevented;
+""",
+        _DOCK_STORAGE,
+    )
+    assert result["topLevelError"] is None
+    assert result["first"] == "300px"
+    assert result["during"] == ["none", "none"]  # the charts let the pointer through
+    assert result["up"] == ["500px", {"height": 500, "folded": False}]
+    assert result["down"] == ["200px", {"height": 200, "folded": False}]
+    assert result["after"] == ["", ""]  # and take it again once the divider is let go
+    assert result["over"] == "200px"
+    assert result["prevented"] is True
+
+
+def test_a_cancelled_drag_of_the_docks_divider_gives_the_charts_the_pointer_back():
+    result = _manual(
+        _DOCK + """
+ev('dockDragStart')({clientY: 560, preventDefault() {}});
+fire('pointermove', document.body, {clientY: 460});
+fire('pointercancel', document.body, {});                // a finger's drag the browser took
+out.after = frames();
+fire('pointermove', document.body, {clientY: 100});
+out.height = dock.style.height;
+""",
+        _DOCK_STORAGE,
+    )
+    assert result["topLevelError"] is None
+    assert result["after"] == ["", ""]
+    assert result["height"] == "400px"  # where the drag was, not where the pointer went after
+
+
+class _Inside(HTMLParser):
+    """The ids of the elements inside the one with id *outer*, in their order."""
+
+    _VOID = {"input", "br", "img", "hr", "meta", "link", "source", "wbr", "col", "area"}
+
+    def __init__(self, outer: str):
+        super().__init__()
+        self.outer, self.depth, self.ids = outer, 0, []
+
+    def handle_starttag(self, tag, attrs):
+        found = dict(attrs).get("id")
+        if self.depth:
+            if found:
+                self.ids.append(found)
+            if tag not in self._VOID:
+                self.depth += 1
+        elif found == self.outer:
+            self.depth = 1
+
+    def handle_endtag(self, tag):
+        if self.depth and tag not in self._VOID:
+            self.depth -= 1
+
+
+def test_the_divider_takes_a_finger_and_the_tickets_last_lines_stay_in_view():
+    """A string check (Chromium was looked at for the rest): the divider listens for any
+    pointer and keeps a finger's drag from scrolling; the ticket's preview, «Place by lines»,
+    the place button and its message sit together at the ticket's bottom, kept in view while
+    its fields scroll above them."""
+    html = PAGE_HTML.read_text(encoding="utf-8")
+    assert '<div id="tsplit" onpointerdown="dockDragStart(event)"' in html
+    assert re.search(r"#tsplit\{[^}]*touch-action:none", html)
+    inside = _Inside("tk-foot")
+    inside.feed(html)
+    assert inside.ids == ["tk-preview", "tk-lines", "tk-unlines", "tk-place", "tk-msg"]
+    assert re.search(r"#ticket\{[^}]*overflow:auto", html)
+    assert re.search(r"#tk-foot\{[^}]*position:sticky;bottom:0;background:var\(--bg\)", html)
 
 
 # The chart's side: a trade's lines are the program's, dragged with the key; the
