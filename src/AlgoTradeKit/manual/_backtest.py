@@ -61,6 +61,7 @@ from ._server import (
     report_channel,
 )
 from ._session import TICKS_CANDLES, TICKS_VENUE, ManualSession, journal_state
+from ._strategy import required_arguments
 from ._symbols import PREFERRED_MAX, SymbolBook
 from ._whatif import WhatIfWorker
 
@@ -103,14 +104,17 @@ class ManualBacktest:
         (``"metatrader"``, ``"binance-spot"``, ``"binance-futures"``) from which
         one is made.
     strategy : type | callable | None
-        A ``BaseStrategy`` subclass, or a function with no arguments that returns a
-        strategy: walked beside the replay as a live session walks it, and shown on
-        the charts whose «STRATEGY» switch is on.  With one, the panel's form offers
-        «Strategy on the charts».
-    strategy_config : SimulateConfig | None
+        A ``BaseStrategy`` subclass, a function with no arguments that returns a
+        strategy, or a function of the backtest (v1.4.0: it is given a
+        ``StrategyBacktest`` — the backtest's symbol, range and form — so each symbol
+        can have its own settings): walked beside the replay as a live session walks
+        it, and shown on the charts whose «STRATEGY» switch is on.  With one, the
+        panel's form offers «Strategy on the charts».
+    strategy_config : SimulateConfig | callable | None
         The strategy's own account (v1.4.0): its positions are worked out as a live
         session's are, and a chart's «STRATEGY» menu shows them («Positions»).  Your
-        account, journal, report and what-if never see them.  ``None``: the
+        account, journal, report and what-if never see them.  A function of the
+        backtest (a ``StrategyBacktest``) returns each backtest's.  ``None``: the
         backtest's balance, spread, commission, leverage and symbol, at 1 % risk a
         trade.
     strategy_stepper : callable | None
@@ -145,7 +149,7 @@ class ManualBacktest:
         broker: Any,
         strategy: Any = None,
         *,
-        strategy_config: SimulateConfig | None = None,
+        strategy_config: SimulateConfig | Callable[..., SimulateConfig] | None = None,
         strategy_stepper: Callable[..., Any] | None = None,
         strategy_charts: dict[str, Callable[..., Any]] | None = None,
         folder: str | os.PathLike[str] | None = None,
@@ -1111,16 +1115,17 @@ def _check_strategy(strategy: Any) -> Any:
         if issubclass(strategy, BaseStrategy):
             return strategy
     elif callable(strategy) and not isinstance(strategy, BaseStrategy):
-        return strategy
+        if required_arguments(strategy) in (0, 1):  # v1.4.0: or a function of the backtest
+            return strategy
     raise TypeError(
         "ManualBacktest: strategy must be a BaseStrategy subclass, or a function that returns "
-        f"a strategy, got {strategy!r}."
+        f"a strategy, got {strategy!r}; a function takes no argument, or one (the backtest)."
     )
 
 
 def _check_strategy_parts(
     strategy: Any, config: Any, stepper: Any, charts: Any
-) -> tuple[SimulateConfig | None, Any, dict[str, Any] | None]:
+) -> tuple[Any, Any, dict[str, Any] | None]:
     """``strategy_config``, ``strategy_stepper`` and ``strategy_charts``, checked."""
     if strategy is None and (config is not None or stepper is not None or charts is not None):
         raise ValueError(
@@ -1128,9 +1133,11 @@ def _check_strategy_parts(
             "strategy: give strategy= too."
         )
     if config is not None and not isinstance(config, SimulateConfig):
-        raise TypeError(
-            f"ManualBacktest: strategy_config must be a SimulateConfig, got {config!r}."
-        )
+        if not callable(config) or required_arguments(config) != 1:
+            raise TypeError(
+                "ManualBacktest: strategy_config must be a SimulateConfig or a "
+                f"function(backtest) that returns one, got {config!r}."
+            )
     if stepper is not None and not callable(stepper):
         raise TypeError(
             "ManualBacktest: strategy_stepper must be a function(strategy, stepper), "
