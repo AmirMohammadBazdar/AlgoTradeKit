@@ -1072,7 +1072,13 @@ window.addEventListener('message', ev => {
       if(manual) tkLinesMoved(id, msg.which, Number(msg.price));
       break;
     case 'ticket-key':
-      if(manual) tkKey(msg.key);
+      if(!manual) break;
+      if(msg.key === 'escape' && document.getElementById('mb-goto-box').classList.contains('open'))
+        manualGotoClose();                              // v1.4.0: Esc in a chart ends «Go to»
+      else tkKey(msg.key);
+      break;
+    case 'goto-picked':                                 // v1.4.0: «Go to» by a click
+      if(manual) manualGotoPicked(Number(msg.to));
       break;
     case 'replay-key':
       // v1.4.0: Space or Shift+→ pressed in a chart of a manual backtest's page
@@ -1326,17 +1332,28 @@ function manualWhatIf(value){
 function manualGotoOpen(){
   const box = document.getElementById('mb-goto-box');
   if(!box) return;
-  if(box.classList.contains('open')){ box.classList.remove('open'); return; }
+  if(box.classList.contains('open')){ manualGotoClose(); return; }
   if(!manualAllowed()) return;
   const input = document.getElementById('mb-goto-at');
   if(input && mstate) input.value = manualInputValue(mstate.clock + 1);
   box.classList.add('open');
+  manualGotoArm(true);           // v1.4.0: or a click on a candle of any chart
   try{ input.focus(); }catch{}
+}
+function manualGotoClose(){
+  const box = document.getElementById('mb-goto-box');
+  if(box) box.classList.remove('open');
+  manualGotoArm(false);
+}
+function manualGotoArm(on){
+  Object.values(frames).forEach(win => {
+    try{ win.postMessage({t: on ? 'goto-arm' : 'goto-disarm'}, '*'); }catch{}
+  });
 }
 function manualGotoKey(e){
   if(e.key === 'Enter'){ manualGotoSubmit(); e.preventDefault(); }
   else if(e.key === 'Escape'){
-    document.getElementById('mb-goto-box').classList.remove('open');
+    manualGotoClose();
     e.preventDefault();
   }
 }
@@ -1344,7 +1361,16 @@ function manualGotoSubmit(){
   if(!manualAllowed()) return;
   const to = manualParse(document.getElementById('mb-goto-at').value);
   if(to == null){ manualSay('Go to: that is not a date and a time'); return; }
-  document.getElementById('mb-goto-box').classList.remove('open');
+  manualGotoClose();
+  manualSend({type: 'goto', to});
+}
+// v1.4.0: a candle clicked on a chart while «Go to» is open: the replay goes to its
+// close at once (QG.1 a, QG.2 a); an earlier time asks first, as a typed one does
+function manualGotoPicked(to){
+  const box = document.getElementById('mb-goto-box');
+  if(!box || !box.classList.contains('open') || !Number.isFinite(to)) return;
+  manualGotoClose();
+  if(!manualAllowed()) return;
   manualSend({type: 'goto', to});
 }
 // An earlier time goes back (Q3.2 b): the page asks first, every time
