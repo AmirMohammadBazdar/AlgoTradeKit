@@ -14,6 +14,7 @@ the strategy is a picture (Q7.2 a).
 
 from __future__ import annotations
 
+import dataclasses
 import importlib.util
 import json
 import math
@@ -30,7 +31,7 @@ from test_manual_replay import Chart, Page
 
 import AlgoTradeKit.data._download as download
 from AlgoTradeKit.manual import ManualBacktest
-from AlgoTradeKit.manual._strategy import StrategyWalk, strategy_candles
+from AlgoTradeKit.manual._strategy import StrategyBacktest, StrategyWalk, strategy_candles
 from AlgoTradeKit.simulate import SimulateConfig, SimulationStepper
 from AlgoTradeKit.strategy import BaseStrategy, ExitSignal, Signal
 from AlgoTradeKit.visual import server as _visual_server
@@ -1053,7 +1054,94 @@ class TestTheMenu:
             socket_.close()
 
 
+class TestToldItsBacktest:
+    """QUESTIONS-GOTO, QG.3 a: a strategy function and an account function of one
+    argument are told the backtest they are made for."""
+
+    def test_the_walk_tells_both_functions_its_backtest(self):
+        told = []
+        backtest = StrategyBacktest(
+            name="XAUUSD 2026-11-03 to 2026-11-03",
+            symbol="XAUUSD",
+            venue="metatrader",
+            start_ms=_NOV3,
+            end_ms=_NOV3 + 3 * 60 * _MIN - 1,
+            balance=5_000.0,
+            spread=0.3,
+            commission=4.5,
+            leverage=20.0,
+            symbol_info={"digits": 2},
+        )
+
+        def strategy(bt):
+            told.append(("strategy", bt))
+            return QuickLinesCross()
+
+        def account(bt):
+            told.append(("account", bt))
+            return dataclasses.replace(_ACCOUNT, initial_balance=bt.balance, leverage=bt.leverage)
+
+        rows = _rows(_NOV2, _NOV3 + 3 * 60 * _MIN)
+        walk = _walked(strategy, rows, _NOV3, backtest.end_ms, config=account, backtest=backtest)
+        assert walk.state == "done"
+        assert told == [("strategy", backtest), ("account", backtest)]
+        assert (walk.config.initial_balance, walk.config.leverage) == (5_000.0, 20.0)
+        assert walk.stepper.config is walk.config and walk.has_account
+
+    def test_an_account_function_that_returns_no_config_stops_the_walk(self):
+        rows = _rows(_NOV2, _NOV3 + 2 * 60 * _MIN)
+        walk = _walked(
+            QuickLinesCross, rows, _NOV3, _NOV3 + 2 * 60 * _MIN - 1, config=lambda bt: None
+        )
+        assert walk.state == "failed"
+        assert walk.text == (
+            "stopped at 2026-11-03 00:00: TypeError: strategy_config(backtest) returned None, "
+            "not a SimulateConfig"
+        )
+
+    def test_the_opened_backtest_is_the_one_they_are_told(self, make):
+        seen = []
+
+        def strategy(bt):
+            seen.append(bt)
+            return QuickLinesCross()
+
+        backtest = make(strategy=strategy, strategy_config=lambda bt: _ACCOUNT)
+        panel = Socket(backtest)
+        bid = _create(panel, strategy_on_charts=True)["id"]
+        walk = _walk_of(backtest, bid)
+        session = backtest._open[bid].session
+        settings = session.settings
+        [bt] = seen
+        assert (bt.name, bt.symbol, bt.start_ms, bt.end_ms) == (
+            session.name,
+            "XAUUSD",
+            session.start_ms,
+            session.end_ms,
+        )
+        assert (bt.balance, bt.spread, bt.commission, bt.leverage) == (
+            float(settings["balance"]),
+            float(settings["spread"]),
+            float(settings["commission"]),
+            float(settings["leverage"]),
+        )
+        assert bt.symbol_info["digits"] == 2 and bt.venue == settings["venue"]
+        assert walk.config is _ACCOUNT
+        panel.close()
+
+
 class TestItsSettings:
+    def test_a_function_of_more_than_the_backtest_is_refused(self):
+        venue = Venue(_rows(_NOV3, _NOV3 + 60 * _MIN))
+        with pytest.raises(TypeError, match=r"takes no argument, or one \(the backtest\)"):
+            ManualBacktest(venue, lambda a, b: None)
+        with pytest.raises(TypeError, match=r"takes no argument, or one \(the backtest\)"):
+            ManualBacktest(venue, lambda *, kind: None)
+        with pytest.raises(TypeError, match=r"SimulateConfig or a function\(backtest\)"):
+            ManualBacktest(venue, QuickLinesCross, strategy_config=lambda: _ACCOUNT)
+        with pytest.raises(TypeError, match=r"SimulateConfig or a function\(backtest\)"):
+            ManualBacktest(venue, QuickLinesCross, strategy_config=lambda a, b: _ACCOUNT)
+
     def test_they_are_checked_when_the_backtest_is_made(self):
         venue = Venue(_rows(_NOV3, _NOV3 + 60 * _MIN))
         with pytest.raises(ValueError, match="belong to a strategy"):
