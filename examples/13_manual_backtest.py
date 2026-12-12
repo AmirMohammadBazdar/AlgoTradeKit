@@ -30,8 +30,9 @@ every browser on it:
   switches it.  Its indicators (INDICATORS) and your drawings are kept with it;
 * the bar under the page's header: ▶ / ⏸ at ×1 … ×3600 real time (×10 at first: a 1m
   candle in 6 s), ▶| one tick or one candle of any chart's timeframe, «Go to» a date
-  and time — an earlier one goes back, once you say OK — and the replay's time.  Space
-  plays or pauses, Shift+→ steps, with the pointer on a chart too;
+  and time — or, once it is open, a click on a candle of any chart: the replay goes to
+  that candle's close — an earlier one goes back, once you say OK — and the replay's
+  time.  Space plays or pauses, Shift+→ steps, with the pointer on a chart too;
 * each chart's newest candle forms from the ticks played so far; a weekend takes no
   time; with «Pause on fills and closes» on (it is at first) the replay stops at the
   tick that fills an order or closes a position, and it always stops at the end;
