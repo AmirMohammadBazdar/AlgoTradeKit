@@ -101,6 +101,8 @@ _NEWEST = {
     "journal": ("journal",),
     "markers": ("markers",),
     "strategy_switch": ("strategy_switch",),
+    "strategy_parts": ("strategy_parts",),
+    "positions_switch": ("positions_switch",),
     "whatif": ("whatif",),
     "whatif_progress": ("whatif_progress",),
 }
@@ -109,8 +111,8 @@ _MERGED = "candles"
 #: ticket's symbol, the toolbox's lists; then the replay's state).
 _PAGE_KEPT = ("trading", "history", "journal", "replay")
 #: What a chart's page is sent after its init when it connects (Part 8: the strategy's
-#: switch and markers).
-_CHART_KEPT = ("strategy_switch", "markers")
+#: switch and markers; then its parts and the «POSITIONS» menu).
+_CHART_KEPT = ("strategy_switch", "markers", "strategy_parts", "positions_switch")
 #: The updates a page answers (``_ACK``) once it has drawn them.
 _ANSWERED = ("candles", "replay")
 _ACK = '{"type":"ack"}'
