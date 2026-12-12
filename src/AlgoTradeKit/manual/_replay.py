@@ -86,7 +86,7 @@ from ._charts import (
 from ._journal import JOURNAL_FILE, Saver, read_json, read_lines, write_json
 from ._server import ChartView, page_channel
 from ._session import TICKS_VENUE
-from ._strategy import POSITIONS, SIGNALS, WALKING, StrategyWalk
+from ._strategy import POSITIONS, SIGNALS, WALKING, StrategyBacktest, StrategyWalk
 from ._trading import (
     changes_from,
     chart_atr,
@@ -546,24 +546,40 @@ class Replay:
     def _start_walk(self) -> None:
         session, owner = self.session, self.owner
         self._account_drawn = {}
+        given = getattr(owner, "strategy_config", None)
         self.walk = StrategyWalk(
             owner.strategy,
             self.candles.frame,
             session.start_ms,
             session.end_ms,
             progress=self._walk_progress,
-            config=self._strategy_account(),
+            config=given if given is not None else self._strategy_account(),
             stepper_hook=getattr(owner, "strategy_stepper", None),
             charts=getattr(owner, "strategy_charts", None),
+            backtest=self._strategy_backtest(),
         )
         self.walk.start()
 
+    def _strategy_backtest(self) -> StrategyBacktest:
+        """What a strategy or an account function is told of this backtest (QG.3 a)."""
+        session = self.session
+        settings = session.settings
+        return StrategyBacktest(
+            name=session.name,
+            symbol=self.symbol,
+            venue=str(settings.get("venue") or ""),
+            start_ms=int(session.start_ms),
+            end_ms=int(session.end_ms),
+            balance=float(settings["balance"]),
+            spread=float(settings["spread"]),
+            commission=float(settings["commission"]),
+            leverage=float(settings["leverage"]),
+            symbol_info=dict(settings["symbol_info"]),
+        )
+
     def _strategy_account(self) -> SimulateConfig:
-        """The strategy's own account (v1.4.0): the program's ``strategy_config``,
-        else this backtest's balance, costs, leverage and symbol at 1 % risk a trade."""
-        given = getattr(self.owner, "strategy_config", None)
-        if given is not None:
-            return given
+        """The strategy's own account when the program gives none (v1.4.0): this
+        backtest's balance, costs, leverage and symbol at 1 % risk a trade."""
         settings = self.session.settings
         info = settings["symbol_info"]
         return SimulateConfig(
@@ -588,7 +604,7 @@ class Replay:
         walk = self.walk
         if walk is None:
             return []
-        return [*walk.layers, SIGNALS, *([POSITIONS] if walk.config is not None else [])]
+        return [*walk.layers, SIGNALS, *([POSITIONS] if walk.has_account else [])]
 
     def _parts_shown(self, feed: ChartFeed) -> set[str]:
         """The parts *feed* shows: none with its switch off, else the ticked ones."""
