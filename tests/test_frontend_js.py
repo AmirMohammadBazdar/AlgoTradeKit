@@ -5997,3 +5997,80 @@ out.looker = [asked('tick'), rows()[0]._tick.checked];
     ]
     assert result["after"] == [True, True]
     assert result["looker"] == [[], True]  # refused: the box goes back
+
+
+# ---------------------------------------------------------------------------
+# v1.4.0 — «Go to» by a click on a candle (QUESTIONS-GOTO: QG.1 a, QG.2 a)
+# ---------------------------------------------------------------------------
+
+
+def test_go_to_arms_every_chart_and_a_clicked_candle_goes_there_at_once():
+    result = _manual("""
+const asked = type => sock.sent.filter(m => m.type === type);
+const box = document.getElementById('mb-goto-box');
+const posted = id => win(id)._posted.map(m => m.t);
+sent(); clearAll();
+ev('manualGotoOpen')();
+out.armed = [box._cls.has('open'), posted('v1'), posted('v2')];
+clearAll();
+fromFrame('v2', {t: 'goto-picked', to: STATE.clock - 1800000});   // a 15m candle's close
+out.went = [asked('goto'), box._cls.has('open'), posted('v1'), posted('v2')];
+sent();
+fromFrame('v1', {t: 'goto-picked', to: STATE.clock - 600000});    // the box is closed: nothing
+out.late = asked('goto');
+ev('manualGotoOpen')(); clearAll();
+fromFrame('v1', {t: 'ticket-key', key: 'escape'});                // Esc in a chart
+out.esc = [box._cls.has('open'), posted('v1'), posted('v2')];
+ev('manualGotoOpen')(); clearAll(); sent();
+document.getElementById('mb-goto-at').value = ev('manualInputValue')(STATE.clock - 59999);
+ev('manualGotoSubmit')();                                          // a typed time, as before
+out.typed = [asked('goto').length, posted('v2')];
+tell({type: 'access', edit: false}); clearAll(); sent();
+ev('manualGotoOpen')();
+out.looker = [box._cls.has('open'), posted('v1')];
+""")
+    assert result["topLevelError"] is None
+    assert result["armed"] == [True, ["goto-arm"], ["goto-arm"]]
+    went = [{"type": "goto", "to": _NOV3_1407 - 1 - 1_800_000}]
+    assert result["went"] == [went, False, ["goto-disarm"], ["goto-disarm"]]
+    assert result["late"] == []
+    assert result["esc"] == [False, ["goto-disarm"], ["goto-disarm"]]
+    assert result["typed"] == [1, ["goto-disarm"]]
+    assert result["looker"] == [False, []]  # a page without the key only looks
+
+
+def test_a_charts_click_sends_the_close_of_the_candle_under_it():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+const tell = m => ev('handleMsg')(m);
+const at = x => { ctx.__toParent.length = 0; ev('gotoClick')(x); return ctx.__toParent.slice(); };
+init();
+mainChartStub().timeScale().coordinateToLogical = x => x / 10;   // a candle every 10 px
+ev('gotoArmOn')();
+out.armed = [ev('gotoArmed'), document.body._cls.has('goto-arm'),
+             document.getElementById('goto-note').style.display];
+out.minute = at(30);                                // the 4th 1m candle, T + 180
+out.after = [ev('gotoArmed'), document.body._cls.has('goto-arm'),
+             document.getElementById('goto-note').style.display];
+ev('gotoArmOn')();
+out.room = at(120);                                 // three candles right of the newest
+ev('gotoArmOn')();
+out.before = [at(-20), ev('gotoArmed')];            // left of the first: nothing, still armed
+tell({type: 'init', title: 'XAUUSD 15m', bars: bars.map((b, i) => Object.assign({}, b,
+  {time: T + i * 900})), indicators: [], drawings: [], sourceTimeframe: '1m',
+  displayTimeframe: '15m', timeframes: ['1m', '15m'], serverReplay: true});
+mainChartStub().timeScale().coordinateToLogical = x => x / 10;
+out.quarter = at(20);                               // the 3rd 15m candle, T + 1800
+ev('gotoArmOff')();
+""",
+        extra_globals=_EMBED + _REPLAY_CHART,
+    )
+    assert result["topLevelError"] is None
+    t = 1793714340
+    assert result["armed"] == [True, True, ""]
+    assert result["minute"] == [{"view": "v2", "t": "goto-picked", "to": (t + 180 + 60) * 1000}]
+    assert result["after"] == [False, False, "none"]
+    assert result["room"] == [{"view": "v2", "t": "goto-picked", "to": (t + 720 + 60) * 1000}]
+    assert result["before"] == [[], True]
+    assert result["quarter"] == [{"view": "v2", "t": "goto-picked", "to": (t + 1800 + 900) * 1000}]
