@@ -47,7 +47,7 @@ from ..broker import Broker, BrokerError
 from ..data import _download, candles_between, ticks_between
 from ..data._download import DAY_MS, is_final, is_metatrader, month_spans, safe_name, venue_folder
 from ..report import build_report_payload
-from ..simulate import SIZE_LOTS, SIZE_RISK_MONEY, SIZE_RISK_PERCENT, SIZE_VALUE
+from ..simulate import SIZE_LOTS, SIZE_RISK_MONEY, SIZE_RISK_PERCENT, SIZE_VALUE, SimulateConfig
 from ..strategy import BaseStrategy
 from ._charts import TIMEFRAMES, Candles
 from ._journal import JOURNAL_FILE, SESSION_FILE, read_json, read_lines, write_json
@@ -104,8 +104,27 @@ class ManualBacktest:
         one is made.
     strategy : type | callable | None
         A ``BaseStrategy`` subclass, or a function with no arguments that returns a
-        strategy: shown on the charts chosen (a later release).  With one, the
-        panel's form offers «Strategy on the charts».
+        strategy: walked beside the replay as a live session walks it, and shown on
+        the charts whose «STRATEGY» switch is on.  With one, the panel's form offers
+        «Strategy on the charts».
+    strategy_config : SimulateConfig | None
+        The strategy's own account (v1.4.0): its positions are worked out as a live
+        session's are, and a chart's «STRATEGY» menu shows them («Positions»).  Your
+        account, journal, report and what-if never see them.  ``None``: the
+        backtest's balance, spread, commission, leverage and symbol, at 1 % risk a
+        trade.
+    strategy_stepper : callable | None
+        ``function(strategy, stepper)``, called once before the walk's seed with the
+        account's ``SimulationStepper``: for a strategy that manages its own
+        positions, as a runner that hands it its simulator does.
+    strategy_charts : dict | None
+        The strategy's own charts, by name (v1.4.0): ``{name: function(strategy,
+        chart)}``.  Each function is called once after the seed with a chart that
+        is never shown; what the strategy draws on it from then on is kept with its
+        times, and each name is a layer a chart's «STRATEGY» menu ticks.  The first
+        is the strategy's own chart, as a live session's: the seed's drawings and
+        what ``draw`` and ``erase`` make go there too.  ``None``: one layer,
+        «Drawings», of what ``draw`` and ``erase`` make.
     folder : str | Path | None
         Where the backtests are kept: ``manual_backtests/`` beside the script that
         runs by default (the working folder when there is none: an interactive
@@ -126,6 +145,9 @@ class ManualBacktest:
         broker: Any,
         strategy: Any = None,
         *,
+        strategy_config: SimulateConfig | None = None,
+        strategy_stepper: Callable[..., Any] | None = None,
+        strategy_charts: dict[str, Callable[..., Any]] | None = None,
         folder: str | os.PathLike[str] | None = None,
         host: str = "127.0.0.1",
         port: int = 0,
@@ -134,6 +156,9 @@ class ManualBacktest:
         if key is not None and (not isinstance(key, str) or not key):
             raise ValueError(f"ManualBacktest: key must be a non-empty string, got {key!r}.")
         self.strategy = _check_strategy(strategy)
+        self.strategy_config, self.strategy_stepper, self.strategy_charts = _check_strategy_parts(
+            self.strategy, strategy_config, strategy_stepper, strategy_charts
+        )
         self.broker = Broker(broker) if isinstance(broker, str) else broker
         self.folder = Path(folder) if folder is not None else _default_folder()
         self.key = key
@@ -1091,6 +1116,49 @@ def _check_strategy(strategy: Any) -> Any:
         "ManualBacktest: strategy must be a BaseStrategy subclass, or a function that returns "
         f"a strategy, got {strategy!r}."
     )
+
+
+def _check_strategy_parts(
+    strategy: Any, config: Any, stepper: Any, charts: Any
+) -> tuple[SimulateConfig | None, Any, dict[str, Any] | None]:
+    """``strategy_config``, ``strategy_stepper`` and ``strategy_charts``, checked."""
+    if strategy is None and (config is not None or stepper is not None or charts is not None):
+        raise ValueError(
+            "ManualBacktest: strategy_config, strategy_stepper and strategy_charts belong to a "
+            "strategy: give strategy= too."
+        )
+    if config is not None and not isinstance(config, SimulateConfig):
+        raise TypeError(
+            f"ManualBacktest: strategy_config must be a SimulateConfig, got {config!r}."
+        )
+    if stepper is not None and not callable(stepper):
+        raise TypeError(
+            "ManualBacktest: strategy_stepper must be a function(strategy, stepper), "
+            f"got {stepper!r}."
+        )
+    if charts is None:
+        return config, stepper, None
+    if not isinstance(charts, dict) or not charts:
+        raise TypeError(
+            "ManualBacktest: strategy_charts must be a dict {name: function(strategy, chart)}, "
+            f"got {charts!r}."
+        )
+    for name, function in charts.items():
+        if not isinstance(name, str) or not name.strip() or len(name) > 40:
+            raise ValueError(
+                f"ManualBacktest: a strategy chart's name is 1 to 40 characters, got {name!r}."
+            )
+        if name in ("Signals", "Positions"):
+            raise ValueError(
+                f"ManualBacktest: {name!r} is a part of every strategy's menu: name the chart "
+                "otherwise."
+            )
+        if not callable(function):
+            raise TypeError(
+                f"ManualBacktest: strategy_charts[{name!r}] must be a function(strategy, chart), "
+                f"got {function!r}."
+            )
+    return config, stepper, dict(charts)
 
 
 def _strategy_name(strategy: Any) -> str | None:
