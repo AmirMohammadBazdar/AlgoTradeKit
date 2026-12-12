@@ -1429,6 +1429,7 @@ document.addEventListener('mousedown', e => {
 // ═══════════════════════════════════════════════════════════════
 let mtrade = null;             // the symbol and the backtest ('trading')
 let mhistory = [], mjournal = [];
+let mticked = new Set();       // the closed trades a chart's «POSITIONS: Ticked» draws
 let tbTabNow = 'trade';
 let tbBuilt = null;            // the tab the toolbox's body holds now
 let tbRows = {};               // 'p1' / 'o2' → its row of the Trade tab
@@ -1601,11 +1602,19 @@ function renderHistory(){
   body.innerHTML = '';
   const table = mkEl('table', 'tb-table');
   const head = mkEl('tr');
-  ['Ticket', 'Open', 'Close', 'Type', 'Volume', 'Entry', 'Exit', 'Profit', 'R', 'Commission']
+  ['', 'Ticket', 'Open', 'Close', 'Type', 'Volume', 'Entry', 'Exit', 'Profit', 'R', 'Commission']
     .forEach(c => head.appendChild(mkEl('th', null, c)));
   table.appendChild(head);
   mhistory.forEach(t => {
     const row = mkEl('tr', 'tb-row tb-trade-row');
+    // v1.4.0: ticked, it is drawn on the charts set to «POSITIONS: Ticked»
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.checked = mticked.has(t.ticket);
+    box.title = 'Draw it on the charts whose POSITIONS menu says «Ticked»';
+    box.onchange = () => tickTrades([t.ticket], box.checked, box);
+    row.appendChild(mkEl('td')).appendChild(box);
+    row._tick = box;
     const exit = t.slices && t.slices.length ? t.slices[t.slices.length - 1].price : null;
     [`#${t.ticket}`, fmtT(t.open), fmtT(t.close), t.side, fmtL(t.lots), fmtP(t.entry), fmtP(exit),
      fmtM(t.profit), fmtR(t.r), fmtM(t.commission)].forEach((v, i) => {
@@ -1615,14 +1624,25 @@ function renderHistory(){
     table.appendChild(row);
     if((t.slices || []).length > 1) t.slices.forEach(s => {
       const slice = mkEl('tr', 'tb-slice');
-      ['', '', fmtT(s.time), s.reason, fmtL(s.lots), '', fmtP(s.price), fmtM(s.profit), '', '']
+      ['', '', '', fmtT(s.time), s.reason, fmtL(s.lots), '', fmtP(s.price), fmtM(s.profit), '', '']
         .forEach(v => slice.appendChild(mkEl('td', null, v)));
       table.appendChild(slice);
     });
   });
   body.appendChild(table);
   if(!mhistory.length) body.appendChild(mkEl('div', 'tb-foot', 'No trade has closed yet.'));
+  else {
+    const foot = body.appendChild(mkEl('div', 'tb-foot tb-act'));
+    const all = foot.appendChild(mkEl('button', null, 'Tick all'));
+    all.onclick = () => tickTrades(mhistory.map(t => t.ticket), true);
+    const none = foot.appendChild(mkEl('button', null, 'Untick all'));
+    none.onclick = () => tickTrades(mhistory.map(t => t.ticket), false);
+  }
   tbBuilt = 'history';
+}
+function tickTrades(tickets, on, box){
+  if(!manualAllowed()){ if(box) box.checked = !on; return; }
+  manualSend({type: 'tick', tickets, on});
 }
 function renderJournal(){
   const body = document.getElementById('tb-body');
@@ -2088,6 +2108,7 @@ function tradeMessage(msg){
       return true;
     case 'history':
       mhistory = Array.isArray(msg.trades) ? msg.trades : [];
+      mticked = new Set(Array.isArray(msg.ticked) ? msg.ticked : []);
       if(tbTabNow === 'history'){ tbBuilt = null; tbRender(); }
       return true;
     case 'journal':
