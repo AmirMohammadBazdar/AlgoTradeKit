@@ -97,6 +97,12 @@ body.light #goto-at{color-scheme:light}
          background:var(--bg2);border:1px solid var(--border);border-radius:6px;
          padding:4px;box-shadow:0 8px 24px #000a;max-height:60vh;overflow-y:auto}
 #tf-menu.open{display:block}
+/* v1.4.0: a manual backtest's chart — the strategy's parts and your closed trades */
+.pk-menu{display:none;position:fixed;z-index:300;min-width:120px;
+         background:var(--bg2);border:1px solid var(--border);border-radius:6px;
+         padding:4px;box-shadow:0 8px 24px #000a;max-height:60vh;overflow-y:auto}
+.pk-menu.open{display:block}
+.pk-sep{height:1px;background:var(--border);margin:3px 2px}
 .tf-opt{display:block;width:100%;text-align:left;padding:5px 9px;border:0;border-radius:4px;
         background:transparent;color:var(--text2);cursor:pointer;font-size:11px;
         font-family:'Courier New',monospace}
@@ -363,10 +369,17 @@ body.no-edit .il-btn.il-edit{opacity:.35;cursor:not-allowed}
   <!-- v1.4.0: a manual backtest's strategy on this chart -->
   <button class="tb" id="strat-btn" onclick="toggleStrategy()" style="display:none;font-family:'Courier New',monospace;font-size:10px;letter-spacing:.05em"
           title="The strategy's drawings and signals, as they stood at the replay's time">STRATEGY</button>
+  <button class="tb" id="strat-more" onclick="toggleStratMenu()" style="display:none;min-width:16px;padding:0 4px"
+          title="Which parts of the strategy this chart shows">▾</button>
+  <!-- v1.4.0: your closed trades on this chart (a manual backtest's page) -->
+  <button class="tb" id="pos-btn" onclick="togglePosMenu()" style="display:none;font-family:'Courier New',monospace;font-size:10px;letter-spacing:.05em"
+          title="Your closed trades on this chart: none, the ones ticked in History, or all">POSITIONS</button>
   <div class="tsep"></div>
   <div id="tf-wrap" style="display:none">
     <button class="tb" id="tf-btn" onclick="toggleTfMenu()" title="Timeframe — resampled in Python">1m</button>
     <div id="tf-menu"></div>
+    <div id="strat-menu" class="pk-menu"></div>
+    <div id="pos-menu" class="pk-menu"></div>
   </div>
   <div class="tsep" id="tf-sep" style="display:none"></div>
   <button class="tb" id="rp-btn" onclick="replayToggle()" title="Bar replay — step through history"
@@ -4397,7 +4410,7 @@ function applyAccess(){
     el.title=canEdit?_editTitles[id]:NO_EDIT;
   });
   if(!canEdit){
-    closeTfMenu(); closeIndPanel(); closeCandleMenu();
+    closeTfMenu(); closeIndPanel(); closeCandleMenu(); closeChartMenus();
     ctxMenu.style.display='none';
     dragState=null;
   }
@@ -4881,6 +4894,8 @@ document.addEventListener('mousedown', e => {
   if(wrap && !wrap.contains(e.target)) closeTfMenu();
   const go=document.getElementById('goto-wrap');
   if(go && go.contains && !go.contains(e.target)) closeGoto();
+  const inside = id => { const el = document.getElementById(id); return el && el.contains && el.contains(e.target); };
+  if(!['strat-menu', 'strat-more', 'pos-menu', 'pos-btn'].some(inside)) closeChartMenus();
 });
 
 // ═══════════════════════════════════════════════════════════════
@@ -5081,6 +5096,7 @@ function updateCountdown(){
 }
 // It is placed by viewport coordinates, so a resize would leave it stranded
 window.addEventListener('resize', closeTfMenu);
+window.addEventListener('resize', closeChartMenus);
 
 function toggleChartType(){
   chartType=chartType==='candlestick'?'heikinashi':'candlestick';
@@ -5231,6 +5247,93 @@ function markerTip(param){
   tip.style.left = (param.point.x + 14) + 'px';
   tip.style.top = Math.max(0, param.point.y - 28) + 'px';
   tip.style.display = '';
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  THE STRATEGY'S PARTS, AND YOUR CLOSED TRADES (v1.4.0, a manual backtest's page)
+//  «▾» after STRATEGY ticks what the switch shows: each layer of the strategy's
+//  drawings, its signals, its own account's positions. «POSITIONS» draws your
+//  trades closed by the replay's time: none, the ones ticked in History, or all.
+//  The server owns both: a click asks, its answer redraws.
+// ═══════════════════════════════════════════════════════════════
+let strategyParts = [], strategyTicked = [];
+let positionsAvailable = false, positionsMode = 'none';
+const POSITIONS_MODES = [['none', 'None'], ['ticked', 'Ticked'], ['all', 'All']];
+function menuItem(text, on, click){
+  const b = document.createElement('button');
+  b.className = 'tf-opt' + (on ? ' on' : '');
+  b.textContent = (on ? '✓ ' : '\u2003') + text;
+  b.onclick = click;
+  return b;
+}
+function renderStrategyMore(){
+  const more = document.getElementById('strat-more'), menu = document.getElementById('strat-menu');
+  const show = strategyAvailable && strategyParts.length > 0;
+  if(more) more.style.display = show ? '' : 'none';
+  if(!menu) return;
+  if(!show) menu.classList.remove('open');
+  menu.innerHTML = '';
+  strategyParts.forEach(part => {
+    const on = strategyOn && strategyTicked.includes(part);
+    menu.appendChild(menuItem(part, on, () => tickStrategyPart(part)));
+  });
+  menu.appendChild(Object.assign(document.createElement('div'), {className: 'pk-sep'}));
+  menu.appendChild(menuItem('All', false, () => tickStrategyAll(true)));
+  menu.appendChild(menuItem('None', false, () => tickStrategyAll(false)));
+}
+function tickStrategyPart(part){
+  if(!canEdit && refuseNoEdit()) return;
+  const now = strategyOn ? strategyTicked.slice() : [];
+  const at = now.indexOf(part);
+  if(at >= 0) now.splice(at, 1); else now.push(part);
+  sendMsg({type: 'strategy_ticks', ticks: strategyParts.filter(p => now.includes(p))});
+}
+function tickStrategyAll(on){
+  closeChartMenus();
+  if(!canEdit && refuseNoEdit()) return;
+  sendMsg({type: 'strategy_ticks', ticks: on ? strategyParts.slice() : []});
+}
+function openMenuUnder(menuId, buttonId){
+  const menu = document.getElementById(menuId);
+  if(menu.classList.contains('open')){ menu.classList.remove('open'); return; }
+  closeChartMenus();
+  const r = document.getElementById(buttonId).getBoundingClientRect();
+  menu.style.left = r.left + 'px';
+  menu.style.top  = (r.bottom + 4) + 'px';
+  menu.classList.add('open');
+}
+function toggleStratMenu(){
+  if(!strategyAvailable) return;
+  if(!canEdit && refuseNoEdit()) return;
+  openMenuUnder('strat-menu', 'strat-more');
+}
+function renderPositionsButton(){
+  const b = document.getElementById('pos-btn'), menu = document.getElementById('pos-menu');
+  if(b){
+    b.style.display = positionsAvailable ? '' : 'none';
+    b.classList.toggle('on', positionsAvailable && positionsMode !== 'none');
+  }
+  if(!menu) return;
+  if(!positionsAvailable) menu.classList.remove('open');
+  menu.innerHTML = '';
+  POSITIONS_MODES.forEach(([mode, text]) =>
+    menu.appendChild(menuItem(text, mode === positionsMode, () => choosePositions(mode))));
+}
+function togglePosMenu(){
+  if(!positionsAvailable) return;
+  if(!canEdit && refuseNoEdit()) return;
+  openMenuUnder('pos-menu', 'pos-btn');
+}
+function choosePositions(mode){
+  closeChartMenus();
+  if(!canEdit && refuseNoEdit()) return;
+  if(mode !== positionsMode) sendMsg({type: 'positions', mode});
+}
+function closeChartMenus(){
+  ['strat-menu', 'pos-menu'].forEach(id => {
+    const m = document.getElementById(id);
+    if(m) m.classList.remove('open');
+  });
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -5470,6 +5573,17 @@ function handleMsg(msg){
       strategyAvailable = msg.available === true;
       strategyOn = msg.on === true;
       renderStrategyButton();
+      renderStrategyMore();
+      break;
+    case 'strategy_parts':                               // v1.4.0: what its menu ticks
+      strategyParts = Array.isArray(msg.parts) ? msg.parts.filter(p => typeof p === 'string') : [];
+      strategyTicked = Array.isArray(msg.ticked) ? msg.ticked.filter(p => typeof p === 'string') : [];
+      renderStrategyMore();
+      break;
+    case 'positions_switch':                             // v1.4.0: your closed trades
+      positionsAvailable = true;
+      positionsMode = POSITIONS_MODES.some(([m]) => m === msg.mode) ? msg.mode : 'none';
+      renderPositionsButton();
       break;
     case 'markers':
       applyMarkers(msg.markers);
