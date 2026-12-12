@@ -29,15 +29,20 @@ What the walk adds (v1.4.0, ``QUESTIONS-POSITIONS``):
   first one is the strategy's own chart, as a live session's: it holds the seed's
   drawings and what ``draw`` and ``erase`` make.
 * **Shown as far as it has walked**: a chart need not wait for the end.
+* **Told its backtest** (QUESTIONS-GOTO, QG.3 a): a strategy function, or an account
+  function, that takes one argument is given the backtest's ``StrategyBacktest`` — its
+  symbol, range and form — so one program can run each symbol with its own settings.
 """
 
 from __future__ import annotations
 
+import inspect
 import logging
 import threading
 import time
 from bisect import bisect_right
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -72,10 +77,56 @@ DRAWINGS, SIGNALS, POSITIONS = "Drawings", "Signals", "Positions"
 _COLUMNS = ["timestamp", "open", "high", "low", "close", "volume"]
 
 
-def make_strategy(given: Any) -> BaseStrategy:
+@dataclass(frozen=True)
+class StrategyBacktest:
+    """
+    What a function given to ``ManualBacktest(strategy=, strategy_config=)`` is told of
+    the backtest it makes a strategy or an account for (v1.4.0): its name, its symbol
+    and the venue's facts about it (``symbol_info``: digits, contract size, lots), its
+    range (UTC ms in the venue's stamps), and the account its form was given.
+    """
+
+    name: str
+    symbol: str
+    venue: str
+    start_ms: int
+    end_ms: int
+    balance: float
+    spread: float
+    commission: float
+    leverage: float
+    symbol_info: dict = field(default_factory=dict)
+
+
+def required_arguments(given: Any) -> int | None:
+    """How many arguments a function must be given (``None``: no signature to read,
+    or a required keyword-only argument)."""
+    try:
+        parameters = inspect.signature(given).parameters.values()
+    except (TypeError, ValueError):
+        return None
+    required = 0
+    for parameter in parameters:
+        if parameter.default is not parameter.empty:
+            continue
+        if parameter.kind in (parameter.POSITIONAL_ONLY, parameter.POSITIONAL_OR_KEYWORD):
+            required += 1
+        elif parameter.kind is parameter.KEYWORD_ONLY:
+            return None
+    return required
+
+
+def takes_backtest(given: Any) -> bool:
+    """Whether *given* wants the backtest: a function of one argument (a class is
+    made with none)."""
+    return not isinstance(given, type) and required_arguments(given) == 1
+
+
+def make_strategy(given: Any, backtest: StrategyBacktest | None = None) -> BaseStrategy:
     """A fresh strategy from what ``ManualBacktest(strategy=)`` was given: a
-    ``BaseStrategy`` subclass, or a function with no arguments that returns one."""
-    made = given()
+    ``BaseStrategy`` subclass, a function with no arguments that returns one, or a
+    function of the backtest (v1.4.0)."""
+    made = given(backtest) if takes_backtest(given) else given()
     if not isinstance(made, BaseStrategy):
         raise TypeError(f"the strategy function returned {made!r}, not a BaseStrategy")
     return made
@@ -159,9 +210,10 @@ class StrategyWalk:
         end_ms: int,
         *,
         progress: Callable[[StrategyWalk], None] | None = None,
-        config: SimulateConfig | None = None,
+        config: SimulateConfig | Callable[[StrategyBacktest], SimulateConfig] | None = None,
         stepper_hook: Callable[[BaseStrategy, SimulationStepper], Any] | None = None,
         charts: dict[str, Callable[[BaseStrategy, Chart], Any]] | None = None,
+        backtest: StrategyBacktest | None = None,
     ) -> None:
         self._given = given
         self._candles = candles  # the backtest's 1m candles, the history's included
@@ -191,7 +243,11 @@ class StrategyWalk:
         self._now = self.start_ms - 1  # the close of the candle being walked
         # Its account (v1.4.0): its stepper, and each trade's state as it changed —
         # (when, trade id, ("open", position) or ("closed", markers)) — in order
-        self.config = config
+        # A function of the backtest is called in the walk: what it raises stops the walk
+        self._config_given = config
+        self.config = config if isinstance(config, SimulateConfig) else None
+        self.has_account = config is not None
+        self._backtest = backtest
         self._stepper_hook = stepper_hook
         self.stepper: SimulationStepper | None = None
         self._pos_events: list[tuple[int, int, tuple]] = []
@@ -273,7 +329,7 @@ class StrategyWalk:
                 with self._lock:
                     candles, end = self._candles, self.end_ms
                 if self._strategy is None:
-                    self._strategy = make_strategy(self._given)
+                    self._strategy = make_strategy(self._given, self._backtest)
                     self.timeframe = normalize_timeframe(self._strategy.primary_timeframe)
                     if self.timeframe not in TIMEFRAME_MS:
                         raise ValueError(f"the timeframe {self.timeframe!r} cannot be walked")
@@ -347,6 +403,13 @@ class StrategyWalk:
             raise ValueError("there are no candles to walk")
         strategy._draw_hook = None  # run() collects what it draws: result.drawings
         seed = seed.reset_index(drop=True)
+        if self.has_account and self.config is None:  # a function of the backtest
+            made = self._config_given(self._backtest)
+            if not isinstance(made, SimulateConfig):
+                raise TypeError(
+                    f"strategy_config(backtest) returned {made!r}, not a SimulateConfig"
+                )
+            self.config = made
         if self.config is not None:
             self.stepper = SimulationStepper(self.config, record_balance_history=False)
             if self._stepper_hook is not None:  # before the seed, as its runner does
