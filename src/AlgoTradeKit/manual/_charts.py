@@ -197,6 +197,14 @@ class ChartFeed:
         self.strategy_shown: dict[str, dict] = {}
         self.markers_shown: list[dict] = []
         self.strategy_count: tuple | None = None
+        # Which parts of the strategy the switch shows (v1.4.0): ``None`` all of them,
+        # else their names (its charts' layers, «Signals», «Positions»)
+        self.strategy_ticks: list[str] | None = None
+        # Your closed trades on this chart (v1.4.0, «POSITIONS»): "none", "ticked" or
+        # "all", what is drawn of them by id, and what that was worked out from
+        self.positions = "none"
+        self.positions_shown: dict[str, dict] = {}
+        self.positions_mark: Any = None
         # The what-if (Part 9): the scenario's trades this chart shows, by ticket —
         # the drawings of each, and what they were drawn from
         self.whatif_ids: dict[int, list[str]] = {}
@@ -471,9 +479,13 @@ class ChartFeed:
 
     def snapshot(self) -> dict:
         """What ``charts.json`` keeps of this chart."""
-        return {
+        out = {
             "timeframe": self.timeframe,
             "indicators": self.specs(),
             "drawings": self.drawings(),
             "strategy": self.strategy_on,
+            "positions": self.positions,
         }
+        if self.strategy_ticks is not None:
+            out["strategy_ticks"] = list(self.strategy_ticks)
+        return out
