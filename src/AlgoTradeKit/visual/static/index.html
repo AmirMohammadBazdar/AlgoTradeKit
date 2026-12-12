@@ -49,6 +49,7 @@ body{font-family:'Segoe UI',system-ui,sans-serif;background:var(--bg);color:var(
 /* While a start bar is being picked the chart takes a crosshair and says so */
 body.rp-picking #panes{cursor:crosshair}
 body.ticket-arm #panes{cursor:crosshair}   /* v1.4.0: «Place by lines» waits for a click */
+body.goto-arm #panes{cursor:crosshair}     /* v1.4.0: the page's «Go to» waits for a candle */
 #rp-hint{display:none;position:absolute;top:10px;left:50%;transform:translateX(-50%);
          z-index:250;background:var(--accent);color:#fff;font-size:11px;
          padding:5px 12px;border-radius:5px;box-shadow:0 4px 14px #0006}
@@ -1315,6 +1316,8 @@ if(embedded){
                               break;
       case 'style':           onStyleRelayed();                        break;
       case 'lines-arm':       ticketArmOn(msg);                        break;  // v1.4.0
+      case 'goto-arm':        gotoArmOn();                             break;  // v1.4.0
+      case 'goto-disarm':     gotoArmOff();                            break;
       case 'lines-disarm':    ticketArmOff();                          break;
       case 'lines-set':       ticketLinesSet(msg.lines);               break;
       case 'lines-clear':     ticketArmOff(); ticketLinesSet([]);      break;
@@ -3674,6 +3677,11 @@ document.addEventListener('mouseup',()=>{
 });
 
 document.getElementById('panes').addEventListener('click',e=>{
+  if(gotoArmed){                                    // v1.4.0: the page's «Go to»
+    const r=document.getElementById('panes').getBoundingClientRect();
+    gotoClick(e.clientX-r.left);
+    return;
+  }
   if(ticketArm){                                    // v1.4.0: «Place by lines»
     noteShift(e);
     const r=document.getElementById('panes').getBoundingClientRect();
@@ -5411,6 +5419,53 @@ function ticketArmClick(cx, cy){
   ticketArm = null;
   document.body.classList.remove('ticket-arm');
   postToPage({t: 'lines-placed', price});
+}
+
+// ═══════════════════════════════════════════════════════════════
+//  GO TO BY A CLICK (v1.4.0, a manual backtest's page)
+//  The page's «Go to» arms every chart: a click on a candle sends the page that
+//  candle's close (QG.1 a), on this chart's timeframe, and the replay goes there at
+//  once (QG.2 a; going back still asks). Right of the newest candle it is the close
+//  of the candle that would stand there; left of the first candle, nothing.
+// ═══════════════════════════════════════════════════════════════
+let gotoArmed = false;
+function gotoArmOn(){
+  gotoArmed = true;
+  document.body.classList.add('goto-arm');
+  gotoNote(true);
+}
+function gotoArmOff(){
+  gotoArmed = false;
+  document.body.classList.remove('goto-arm');
+  gotoNote(false);
+}
+function gotoNote(show){
+  let note = document.getElementById('goto-note');
+  if(!note){
+    if(!show) return;
+    note = document.createElement('div');
+    note.id = 'goto-note';
+    note.style.cssText = 'position:absolute;z-index:30;left:8px;top:6px;pointer-events:none;'
+      + 'padding:3px 8px;border-radius:4px;font-size:11px;font-family:Courier New,monospace;'
+      + 'background:var(--bg2,#161b22);color:var(--accent,#58a6ff);'
+      + 'border:1px solid var(--accent,#58a6ff)';
+    note.textContent = 'Click a candle: the replay goes to its close';
+    document.getElementById('panes').appendChild(note);
+  }
+  note.style.display = show ? '' : 'none';
+}
+// The close of the candle at x, where the replay is sent (ms); null left of the first
+function gotoTargetAt(cx){
+  const bars = scaleBars();
+  const opened = candleTimeAt(cx);
+  if(opened == null || !bars.length || opened < bars[0].time) return null;
+  return (opened + displayTfSec()) * 1000;
+}
+function gotoClick(cx){
+  const to = gotoTargetAt(cx);
+  if(to == null) return;
+  gotoArmOff();
+  postToPage({t: 'goto-picked', to});
 }
 
 // In a page, Space and Shift+→ belong to the page's replay bar
