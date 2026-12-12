@@ -5844,3 +5844,156 @@ out.view2 = ts.getVisibleLogicalRange();
     assert result["first"] == "09:01"
     assert result["ranges"] == 0
     assert result["view2"] == {"from": 5, "to": 21}
+
+
+# ---------------------------------------------------------------------------
+# v1.4.0 — a manual backtest's chart: the strategy's parts and your closed trades;
+# the History tab's ticks (QUESTIONS-POSITIONS)
+# ---------------------------------------------------------------------------
+
+
+def test_a_charts_strategy_menu_ticks_its_parts_and_asks_the_server():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init();
+const tell = m => ev('handleMsg')(m);
+const more = document.getElementById('strat-more'), menu = document.getElementById('strat-menu');
+const items = () => menu.children.filter(c => c.tagName === 'BUTTON')
+  .map(c => [c.textContent.replace('\\u2003', ''), c._cls.has('on')]);
+const click = name => menu.children.find(c => c.textContent.endsWith(name)).onclick();
+const asked = () => { const a = ctx.__sent.slice(); ctx.__sent.length = 0; return a; };
+tell({type: 'strategy_switch', available: false, on: false});
+out.before = more.style.display;
+tell({type: 'strategy_switch', available: true, on: true});
+tell({type: 'strategy_parts', parts: ['Zones', 'Orders', 'Signals', 'Positions'],
+      ticked: ['Zones', 'Signals']});
+out.shown = more.style.display;
+out.items = items();
+asked();
+ev('toggleStratMenu')();
+out.open = menu._cls.has('open');
+click('Orders');
+out.orders = asked();
+click('Zones');
+out.zones = asked();
+click('All');
+out.all = [asked(), menu._cls.has('open')];
+ev('toggleStratMenu')();
+click('None');
+out.none = asked();
+tell({type: 'strategy_switch', available: true, on: false});
+out.off = items().map(([, on]) => on);
+click('Positions');
+out.whileOff = asked();
+tell({type: 'access', edit: false});
+click('Zones');
+ev('toggleStratMenu')();
+out.looker = asked();
+tell({type: 'strategy_switch', available: false, on: false});
+out.gone = more.style.display;
+""",
+        extra_globals=_REPLAY_CHART,
+    )
+    assert result["topLevelError"] is None
+    assert (result["before"], result["shown"], result["open"]) == ("none", "", True)
+    assert result["items"] == [
+        ["✓ Zones", True], ["Orders", False], ["✓ Signals", True], ["Positions", False],
+        ["All", False], ["None", False],
+    ]  # fmt: skip
+    assert result["orders"] == [{"type": "strategy_ticks", "ticks": ["Zones", "Orders", "Signals"]}]
+    assert result["zones"] == [{"type": "strategy_ticks", "ticks": ["Signals"]}]
+    assert result["all"] == [
+        [{"type": "strategy_ticks", "ticks": ["Zones", "Orders", "Signals", "Positions"]}],
+        False,
+    ]
+    assert result["none"] == [{"type": "strategy_ticks", "ticks": []}]
+    assert result["off"] == [False] * 6  # nothing shows while the switch is off
+    assert result["whileOff"] == [{"type": "strategy_ticks", "ticks": ["Positions"]}]
+    assert result["looker"] == []  # a page without the key only looks
+    assert result["gone"] == "none"
+
+
+def test_a_charts_positions_menu_says_which_closed_trades_it_draws():
+    result = _run(
+        CHART_HTML,
+        _REPLAY_INIT + """
+init();
+const tell = m => ev('handleMsg')(m);
+const btn = document.getElementById('pos-btn'), menu = document.getElementById('pos-menu');
+const items = () =>
+  menu.children.map(c => [c.textContent.replace('\\u2003', ''), c._cls.has('on')]);
+const click = name => menu.children.find(c => c.textContent.endsWith(name)).onclick();
+const asked = () => { const a = ctx.__sent.slice(); ctx.__sent.length = 0; return a; };
+tell({type: 'positions_switch', mode: 'none'});
+out.shown = [btn.style.display, btn._cls.has('on'), items()];
+asked();
+ev('togglePosMenu')();
+out.open = menu._cls.has('open');
+click('Ticked');
+out.ticked = [asked(), menu._cls.has('open')];
+tell({type: 'positions_switch', mode: 'ticked'});
+out.lit = [btn._cls.has('on'), items()];
+ev('togglePosMenu')();
+click('Ticked');
+out.same = asked();
+tell({type: 'access', edit: false});
+ev('togglePosMenu')();
+click('All');
+out.looker = asked();
+""",
+        extra_globals=_REPLAY_CHART,
+    )
+    assert result["topLevelError"] is None
+    assert result["shown"] == ["", False, [["✓ None", True], ["Ticked", False], ["All", False]]]
+    assert result["open"] is True
+    assert result["ticked"] == [[{"type": "positions", "mode": "ticked"}], False]
+    assert result["lit"] == [True, [["None", False], ["✓ Ticked", True], ["All", False]]]
+    assert result["same"] == []
+    assert result["looker"] == []
+
+
+def test_the_history_tabs_ticks_say_which_trades_ticked_charts_draw():
+    body = """
+const closed = (ticket, profit) => ({ticket, side: 'buy', open: $NOV3_1407 - 600000 + ticket,
+  close: $NOV3_1407 - 60000 + ticket, lots: 0.1, entry: 3899.31, profit, r: profit / 40,
+  commission: 0, slices: [{time: $NOV3_1407 - 60000 + ticket, lots: 0.1, price: 3900.51,
+  reason: 'by hand', profit}]});
+tell({type: 'history', trades: [closed(2, -4), closed(1, 12)], ticked: [2]});
+ev('tbTab')('history');
+const body = document.getElementById('tb-body');
+const rows = () => body.children[0].children.slice(1);
+out.head = body.children[0].children[0].children.map(c => c.textContent);
+out.ticks = rows().map(r => r._tick.checked);
+out.first = rows()[0].children.map(c => c.textContent).slice(1, 3);
+sent();
+rows()[1]._tick.checked = true;
+rows()[1]._tick.onchange();
+out.tick = asked('tick');
+const foot = body.children[1];
+out.foot = foot.children.map(b => b.textContent);
+sent();
+foot.children[0].onclick();
+foot.children[1].onclick();
+out.all = asked('tick');
+tell({type: 'history', trades: [closed(2, -4), closed(1, 12)], ticked: [1, 2]});
+out.after = rows().map(r => r._tick.checked);
+tell({type: 'access', edit: false});
+sent();
+rows()[0]._tick.checked = false;
+rows()[0]._tick.onchange();
+out.looker = [asked('tick'), rows()[0]._tick.checked];
+"""
+    result = _trading(_filled(body, NOV3_1407=_NOV3_1407))
+    assert result["topLevelError"] is None
+    assert result["head"][:3] == ["", "Ticket", "Open"]
+    assert result["ticks"] == [True, False]
+    assert result["first"] == ["#2", "11-03 13:57:12"]  # the tick first, then as before
+    assert result["tick"] == [{"type": "tick", "tickets": [1], "on": True}]
+    assert result["foot"] == ["Tick all", "Untick all"]
+    assert result["all"] == [
+        {"type": "tick", "tickets": [2, 1], "on": True},
+        {"type": "tick", "tickets": [2, 1], "on": False},
+    ]
+    assert result["after"] == [True, True]
+    assert result["looker"] == [[], True]  # refused: the box goes back
