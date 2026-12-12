@@ -549,3 +549,129 @@ class TestTheHelpers:
             "Went back to 2026-11-03 14:05:00",
             "#1 closed 0.1 at 3901.31 (tp1) · balance $10,020.00",
         ]
+
+
+# ---------------------------------------------------------------------------
+# v1.4.0: your closed trades on the charts — each chart's «POSITIONS» menu and the
+# History tab's ticks (QUESTIONS-POSITIONS: QP.1 b and the decided list)
+# ---------------------------------------------------------------------------
+
+
+def _program(chart_socket):
+    """Every drawing the chart's page has now, by id (the init's, then each change)."""
+    shown: dict[str, dict] = {}
+    for message in chart_socket.seen:
+        if message["type"] == "init":
+            shown = {d["id"]: d for d in message.get("drawings") or ()}
+        elif message["type"] in ("add_drawing", "update_drawing"):
+            shown[message["drawing"]["id"]] = message["drawing"]
+        elif message["type"] == "remove_drawing":
+            shown.pop(message["id"], None)
+    return shown
+
+
+def _boxes(chart_socket):
+    """The tickets whose closed trade the chart draws («hist:<ticket>:<n>»)."""
+    while chart_socket.read(0.5) is not None:
+        pass
+    return sorted({int(i.split(":")[1]) for i in _program(chart_socket) if i.startswith("hist:")})
+
+
+def _traded(page):
+    """Three market buys from 14:00: #1 and #2 closed by hand, #3 left open."""
+    asked = 0
+    for ticket in (1, 2, 3):
+        market = _order(kind="market", price=None, size=["lots", 0.10], stop_loss=3890.00,
+                        targets=[[3920.00, 1.0]])  # fmt: skip
+        asked += 1
+        assert _ask(page, asked, type="place", order=market)["ticket"] == ticket
+        page.state(lambda m, t=ticket: any(p["ticket"] == t for p in m["positions"]))
+        if ticket < 3:
+            asked += 1
+            _ask(page, asked, type="close", ticket=ticket)
+            page.state(lambda m, t=ticket: all(p["ticket"] != t for p in m["positions"]))
+
+
+class TestYourClosedTrades:
+    def test_a_charts_menu_draws_none_the_ticked_or_all_of_them(self, make):
+        backtest, bid, panel, page = _opened(make)
+        _at_14(page)
+        _traded(page)
+        replay = backtest._open[bid].replay
+        chart = Chart(backtest, f"/s/{bid}/ws?view=v1")
+        assert chart.until("positions_switch") == {"type": "positions_switch", "mode": "none"}
+        assert _boxes(chart) == []  # none at first: today's look
+
+        chart.send(type="positions", mode="all")
+        chart.until("positions_switch", lambda m: m["mode"] == "all")
+        assert _boxes(chart) == [1, 2]  # #3 is open: its lines, not a box
+        drawn = _program(chart)
+        box = drawn["hist:1:0"]
+        assert (box["type"], box["direction"], box["editable"], box["deletable"]) == (
+            "position_box", "long", False, False,
+        )  # fmt: skip
+        assert {"t3_entry", "t3_sl", "t3_tp1"} <= set(drawn)
+        # A picture: a page's delete or rename puts it back
+        chart.send(type="drawing_deleted", id="hist:1:0")
+        assert (
+            chart.until("add_drawing", lambda m: m["drawing"]["id"] == "hist:1:0")["drawing"] == box
+        )
+        chart.send(type="drawing_updated", drawing=dict(box, label="mine"))
+        back = chart.until("update_drawing", lambda m: m["drawing"]["id"] == "hist:1:0")
+        assert back["drawing"]["label"] == box["label"]
+
+        # Ticked in History: the page's ticks, kept for the backtest
+        page.send(type="tick", tickets=[2], on=True)
+        assert _latest(page, "history", lambda m: m.get("ticked") == [2])["trades"]
+        assert replay._doc["ticked"] == [2]
+        chart.send(type="positions", mode="ticked")
+        chart.until("positions_switch", lambda m: m["mode"] == "ticked")
+        assert _boxes(chart) == [2]
+        page.send(type="tick", tickets=[1, 2], on=True)
+        _latest(page, "history", lambda m: m.get("ticked") == [1, 2])
+        assert _boxes(chart) == [1, 2]
+        page.send(type="tick", tickets=[1], on=False)
+        _latest(page, "history", lambda m: m.get("ticked") == [2])
+        assert _boxes(chart) == [2]
+
+        # While the charts show a what-if scenario, its boxes stand in for these
+        replay.post("whatif", {"id": "u1", "markers": [], "open": []})
+        page.state(lambda m: True)
+        assert _boxes(chart) == []
+        replay.post("whatif", None)
+        page.state(lambda m: True)
+        assert _boxes(chart) == [2]
+
+        # A chart that connects later has them in its init
+        late = Chart(backtest, f"/s/{bid}/ws?view=v1")
+        late.until("init")
+        assert _boxes(late) == [2]
+
+        # A go-back before #2 closed: its box and its tick go
+        closed = _latest(page, "history", lambda m: len(m["trades"]) == 2)["trades"]
+        second = next(t for t in closed if t["ticket"] == 2)
+        page.send(type="goto", to=second["close"], confirm=True)
+        page.state(lambda m: m["clock"] == second["close"] - 1)
+        assert _latest(page, "history", lambda m: m.get("ticked") == [])["ticked"] == []
+        assert _boxes(chart) == []
+        for socket_ in (late, chart, page, panel):
+            socket_.close()
+        backtest.stop()
+        kept = json.loads((replay.session.path / "charts.json").read_text())
+        assert (kept["charts"]["v1"]["positions"], kept["ticked"]) == ("ticked", [])
+
+    def test_a_page_without_the_key_only_looks(self, make):
+        backtest, bid, panel, page = _opened(make, key="secret")
+        _at_14(page)
+        looker = Page(backtest, bid)  # no key
+        looker.until("access")
+        looker.send(type="tick", tickets=[1], on=True)
+        assert looker.until("refused")["text"] == "This page only looks: open it with its key."
+        chart = Chart(backtest, f"/s/{bid}/ws?view=v1")  # no key
+        chart.until("positions_switch")
+        chart.send(type="positions", mode="all")
+        time.sleep(1.0)
+        assert backtest._open[bid].replay.feeds["v1"].positions == "none"
+        assert backtest._open[bid].replay.ticked == set()
+        for socket_ in (chart, looker, page, panel):
+            socket_.close()
