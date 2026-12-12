@@ -17,8 +17,10 @@ from __future__ import annotations
 import importlib.util
 import json
 import math
+import threading
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pandas as pd
 import pytest
@@ -29,7 +31,10 @@ from test_manual_replay import Chart, Page
 import AlgoTradeKit.data._download as download
 from AlgoTradeKit.manual import ManualBacktest
 from AlgoTradeKit.manual._strategy import StrategyWalk, strategy_candles
+from AlgoTradeKit.simulate import SimulateConfig, SimulationStepper
 from AlgoTradeKit.strategy import BaseStrategy, ExitSignal, Signal
+from AlgoTradeKit.visual import server as _visual_server
+from AlgoTradeKit.visual.indicator_renderer import add_strategy_drawings
 
 _MIN = 60_000
 _15M = 15 * _MIN
@@ -357,6 +362,23 @@ class TestTheWalk:
         line = next(payload for _, what, payload in walk.events if what == "draw")
         assert line["type"] == "trendline" and line["time2"] is None
 
+    def test_the_demos_strategy_marks_each_cross_on_a_chart_of_its_own(self):
+        """examples/13 with ``--strategy``: «Lines» (its draw and erase) and «Crosses» (a
+        box at each cross on the chart it is handed), and its own account."""
+        demo = _demo()
+        rows = _rows(_NOV2, _NOV3 + 6 * 60 * _MIN)
+        charts = {"Lines": lambda s, c: None, "Crosses": lambda s, c: s.attach_crosses(c)}
+        end = _NOV3 + 6 * 60 * _MIN - 1
+        walk = _walked(demo.MovingAverageLines, rows, _NOV3, end, charts=charts, config=_ACCOUNT)
+        assert walk.state == "done" and walk.layers == ["Lines", "Crosses"]
+        closes = range(_NOV3 + _15M - 1, end + 1, _15M)
+        lines = [d for c in closes for d in walk.layer_at("Lines", c).values()]
+        assert lines and all(d["type"] == "trendline" for d in lines)  # erased once taken out
+        crosses = walk.layer_at("Crosses", end).values()
+        assert crosses and {d["type"] for d in crosses} == {"box"}
+        assert {d["label"] for d in crosses} <= {"buy", "sell"}
+        assert walk.positions_at(end)
+
     def test_the_demos_cross_that_closes_on_its_line_gives_no_signal(self):
         """Found by the check on gold: a cross candle that closed at its low left no room
         for a stop, and ``Signal`` refuses a stop at the entry — the walk stopped."""
@@ -679,3 +701,370 @@ class TestOnTheCharts:
         assert _strategy_ids(init["drawings"]) == set(walk.drawings_at(two - 1))
         for socket_ in (chart, page, panel):
             socket_.close()
+
+
+# ---------------------------------------------------------------------------
+# v1.4.0: the strategy's own account, its own charts, and the walk shown as far
+# as it has gone (QUESTIONS-POSITIONS: QP.2 b and the decided list)
+# ---------------------------------------------------------------------------
+
+_ACCOUNT = SimulateConfig(
+    initial_balance=10_000,
+    symbol="XAUUSD",
+    exchange_type="metatrader",
+    contract_size=100.0,
+    volume_min=0.01,
+    volume_step=0.01,
+    leverage=100,
+    spread=0.2,
+)
+
+
+def _by_a_stepper(rows, end):
+    """The account worked out without the walk: the strategy's signals over every
+    15m candle to *end* (one backtest ``run()``), then a stepper candle by candle."""
+    frame = strategy_candles(_frame(rows), "15m")
+    frame = frame[frame["timestamp"] + _15M - 1 <= end].reset_index(drop=True)
+    result = QuickLinesCross().run({"15m": frame})
+    signals, exits = {}, {}
+    for s in result.signals:
+        signals.setdefault(s.candle_index, []).append(s)
+    for e in result.exit_signals:
+        exits.setdefault(e.candle_index, []).append(e)
+    stepper = SimulationStepper(_ACCOUNT, record_balance_history=False)
+    for i, r in enumerate(frame.itertuples(index=False)):
+        candle = {"timestamp": int(r.timestamp), "open": r.open, "high": r.high, "low": r.low}
+        candle.update(close=r.close, volume=r.volume)
+        stepper.step(candle, signals.get(i, ()), exits.get(i, ()))
+    return stepper
+
+
+@pytest.fixture(scope="module")
+def accounted():
+    rows = _rows(_NOV2, _NOV3 + 12 * 60 * _MIN)
+    end = _NOV3 + 12 * 60 * _MIN - 1
+    return _walked(QuickLinesCross, rows, _NOV3, end, config=_ACCOUNT), rows, end
+
+
+class TestTheAccount:
+    def test_it_trades_the_strategy_s_signals_as_a_live_session_would(self, accounted):
+        walk, rows, end = accounted
+        stepper = _by_a_stepper(rows, end)
+        final = walk.positions_at(end)
+        closed = [m for kind, body in final.values() if kind == "closed" for m in body]
+        mine = sorted(
+            (m["trade_id"], m["open_time"], m["close_time"], m["net_pnl"]) for m in closed
+        )
+        theirs = sorted(
+            (t.trade_id, t.open_time, t.close_time, t.net_pnl) for t in stepper.closed_trades
+        )
+        assert mine == theirs and len(mine) > 5
+        still = sorted(t for t, (kind, _b) in final.items() if kind == "open")
+        assert still == sorted(p.trade_id for p in stepper.open_positions)
+
+    def test_a_trade_stands_at_each_clock_as_it_was_after_the_last_closed_candle(self, accounted):
+        walk, _rows_, end = accounted
+        kind, markers = next(
+            s for s in walk.positions_at(end).values()
+            if s[0] == "closed" and s[1][0]["open_time"] >= _NOV3
+        )  # fmt: skip
+        tid, opened, closed = (
+            markers[0]["trade_id"],
+            markers[0]["open_time"],
+            markers[-1]["close_time"],
+        )
+        made = opened // _15M * _15M + _15M - 1  # the close of the candle that opened it
+        gone = closed // _15M * _15M + _15M - 1
+        assert tid not in walk.positions_at(made - 1)
+        state, position = walk.positions_at(made)[tid]
+        assert state == "open"
+        assert (position["entry"], position["open_time"]) == (markers[0]["entry_price"], opened)
+        assert walk.positions_at(gone - 1)[tid][0] == "open"
+        assert walk.positions_at(gone)[tid] == ("closed", markers)
+
+    def test_a_strategy_is_handed_its_account_before_the_seed_and_steps_before_it(self):
+        calls = []
+
+        class Watching(QuickLinesCross):
+            def generate_signals(self, i, data):
+                calls.append(("strategy", int(data["15m"]["timestamp"].iat[i])))
+                return super().generate_signals(i, data)
+
+        def hand(strategy, stepper):
+            calls.append(("handed", strategy.lines if hasattr(strategy, "lines") else None))
+            real = stepper.step
+
+            def step(candle, signals=(), exit_signals=()):
+                calls.append(("step", candle["timestamp"]))
+                return real(candle, signals, exit_signals)
+
+            stepper.step = step
+
+        rows = _rows(_NOV2, _NOV3 + 3 * 60 * _MIN)
+        walk = _walked(
+            Watching, rows, _NOV3, _NOV3 + 3 * 60 * _MIN - 1, config=_ACCOUNT, stepper_hook=hand
+        )
+        assert walk.state == "done"
+        assert calls[0] == ("handed", None)  # before the seed: setup() has not run
+        steps = calls[1:]
+        assert steps[0::2] == [("strategy", t) for _k, t in steps[1::2]]
+        assert [k for k, _t in steps[1::2]] == ["step"] * (len(steps) // 2)
+        times = [t for _k, t in steps[0::2]]
+        assert times == sorted(times) and times[-1] == _NOV3 + 3 * 60 * _MIN - _15M
+        assert len(times) == 96 - LinesCross.warmup_period + 12  # the seed's, then the walk's
+
+    def test_without_an_account_there_are_no_positions(self, walked):
+        walk, _rows_, end = walked
+        assert walk.stepper is None and walk.positions_at(end) == {}
+
+
+class MarkedCross(QuickLinesCross):
+    """The cross with a chart of its own besides, as a program hands its strategy
+    one: a box at each cross after the seed, greyed at the next cross and gone at
+    the one after; an indicator put on it is not kept."""
+
+    def setup(self, data):
+        super().setup(data)
+        self.marks = None
+        self.count = 0
+
+    def attach_marks(self, chart):
+        self.marks = chart
+        chart.add_indicator(pd.DataFrame({"time": [1], "value": [1.0]}), name="EMA 60")
+
+    def generate_signals(self, i, data):
+        out = super().generate_signals(i, data)
+        df, chart = data["15m"], self.marks
+        t = int(df["timestamp"].iat[i])
+        if chart is not None and (f"buy{t}" in self.lines or f"sell{t}" in self.lines):
+            n, self.count = self.count, self.count + 1
+            box = {"type": "box", "id": f"mark{n}", "time1": t // 1000, "price1": 3950.0}
+            box.update(time2=t // 1000 + 900, price2=3850.0, color="#ff9800")
+            add_strategy_drawings(chart, SimpleNamespace(drawings=[box]))
+            if n >= 1:
+                chart.update_drawing(f"mark{n - 1}", color="#888888")
+            if n >= 2:
+                chart.remove_drawing(f"mark{n - 2}")
+        return out
+
+
+_CHARTS = {"Lines": lambda s, c: None, "Marks": lambda s, c: s.attach_marks(c)}
+
+
+class TestItsOwnCharts:
+    def test_each_chart_s_drawings_stand_as_they_did_after_each_closed_candle(self):
+        rows = _rows(_NOV2, _NOV3 + 12 * 60 * _MIN)
+        end = _NOV3 + 12 * 60 * _MIN - 1
+        walk = _walked(MarkedCross, rows, _NOV3, end, charts=_CHARTS)
+        assert walk.state == "done" and walk.layers == ["Lines", "Marks"]
+        lines, _marks = _by_hand(rows)
+        crosses = sorted(drawn for drawn, _e in lines.values() if drawn >= _NOV3)
+        assert len(crosses) >= 3
+        for clock in range(_NOV3 + _15M - 1, end + 1, _15M):
+            # «Lines», the strategy's own chart: the seed's drawings, then draw() and erase()
+            keys = {d["key"] for d in walk.layer_at("Lines", clock).values()}
+            assert keys == {k[2:] for k in _standing(lines, clock)}
+            # «Marks»: the newest cross's box, the one before it greyed
+            k = sum(1 for c in crosses if c <= clock)
+            want = {f"mark{k - 1}": "#ff9800"} if k else {}
+            if k >= 2:
+                want[f"mark{k - 2}"] = "#888888"
+            got = walk.layer_at("Marks", clock)
+            assert {i.split(":")[-1]: d["color"] for i, d in got.items()} == want
+            assert all(i.startswith("s:Marks:") for i in got)
+        assert all(
+            r._server.port not in _visual_server._reserved_ports for r in walk._recorders.values()
+        )
+
+    def test_a_chart_function_that_raises_stops_the_walk_there(self):
+        def broken(strategy, chart):
+            raise RuntimeError("no such chart")
+
+        rows = _rows(_NOV2, _NOV3 + 2 * 60 * _MIN)
+        walk = _walked(MarkedCross, rows, _NOV3, _NOV3 + 2 * 60 * _MIN - 1, charts={"Z": broken})
+        assert walk.state == "failed"
+        assert walk.text == "stopped at 2026-11-03 00:00: RuntimeError: no such chart"
+
+
+_GATE = threading.Event()
+_HELD_AT = _NOV3 + 4 * 60 * _MIN  # the walk waits before this 15m candle
+
+
+class HeldCross(QuickLinesCross):
+    """The cross, held at 04:00 until the test lets it go."""
+
+    def update_indicators(self, data, new_index):
+        if int(data["15m"]["timestamp"].iat[new_index]) == _HELD_AT:
+            assert _GATE.wait(_WALK), "never let go"
+        super().update_indicators(data, new_index)
+
+
+class TestShownWhileItWalks:
+    def test_a_walk_is_shown_once_seeded_as_far_as_it_has_gone(self):
+        _GATE.clear()
+        rows = _rows(_NOV2, _NOV3 + 8 * 60 * _MIN)
+        walk = StrategyWalk(HeldCross, _frame(rows), _NOV3, _NOV3 + 8 * 60 * _MIN - 1)
+        walk.start()
+        try:
+            end = time.monotonic() + _WALK
+            while walk.walked_to < _HELD_AT - 1:
+                assert time.monotonic() < end, "it did not walk"
+                time.sleep(0.05)
+            assert (walk.ready, walk.state, walk.walked_to) == (True, "walking", _HELD_AT - 1)
+        finally:
+            _GATE.set()
+        assert walk.join(_WALK) and walk.state == "done"
+
+    def test_the_bar_says_where_the_walk_is_when_the_replay_is_ahead(self, make):
+        _GATE.clear()
+        try:
+            backtest = make(strategy=HeldCross)
+            panel = Socket(backtest)
+            bid = _create(panel, strategy_on_charts=True)["id"]
+            page = Page(backtest, bid)
+            chart = Chart(backtest, f"/s/{bid}/ws?view=v1")
+            chart.until("strategy_switch", lambda m: m["available"])
+            chart.send(type="strategy", on=True)
+            chart.until("strategy_switch", lambda m: m["on"])
+            walk = backtest._open[bid].replay.walk
+            end = time.monotonic() + _WALK
+            while walk.walked_to < _HELD_AT - 1:
+                assert time.monotonic() < end, "it did not walk"
+                time.sleep(0.05)
+            page.send(type="goto", to=_NOV3 + 5 * 60 * _MIN)
+            state = page.state(lambda m: m["clock"] == _NOV3 + 5 * 60 * _MIN - 1)
+            assert state["strategy"] == {
+                "state": "walking",
+                "text": "walking — at 2026-11-03 04:00",
+            }
+            _settle(chart)
+            assert set(_drawn(chart)) == set(walk.drawings_at(_HELD_AT - 1))
+        finally:
+            _GATE.set()
+        assert walk.join(_WALK)
+        page.state(lambda m: (m.get("strategy") or {}).get("state") == "done")
+        _settle(chart)
+        assert set(_drawn(chart)) == set(walk.drawings_at(_NOV3 + 5 * 60 * _MIN - 1))
+        for socket_ in (chart, page, panel):
+            socket_.close()
+
+
+def _program_drawings(chart):
+    """Every program drawing a chart's socket has been sent, init and changes."""
+    shown: dict[str, dict] = {}
+    for m in chart.seen:
+        if m["type"] == "init":
+            shown = {d["id"]: d for d in m["drawings"]}
+        elif m["type"] == "add_drawing":
+            shown[m["drawing"]["id"]] = m["drawing"]
+        elif m["type"] == "remove_drawing":
+            shown.pop(m["id"], None)
+    return shown
+
+
+class TestTheMenu:
+    def test_its_ticks_say_which_parts_a_chart_shows(self, make, folder):
+        backtest = make(strategy=QuickLinesCross)
+        panel = Socket(backtest)
+        bid = _create(panel, strategy_on_charts=True)["id"]
+        page = Page(backtest, bid)
+        walk = _walk_of(backtest, bid)
+        six = _NOV3 + 6 * 60 * _MIN
+        page.send(type="goto", to=six)
+        page.state(lambda m: m["clock"] == six - 1)
+        chart = Chart(backtest, f"/s/{bid}/ws?view=v1")
+        parts = chart.until("strategy_parts")
+        everything = ["Drawings", "Signals", "Positions"]
+        assert parts == {"type": "strategy_parts", "parts": everything, "ticked": everything}
+
+        chart.send(type="strategy_ticks", ticks=["Positions"])
+        chart.until("strategy_parts", lambda m: m["ticked"] == ["Positions"])
+        assert [m for m in chart.seen if m["type"] == "strategy_switch"][-1]["on"] is True
+        _settle(chart)
+        shown = _program_drawings(chart)
+        trades = walk.positions_at(six - 1)
+        assert trades and {i.split(":")[1] for i in shown if i.startswith("acct:")} == {
+            str(t) for t in trades
+        }
+        assert not any(i.startswith("s") for i in shown)
+        for tid, (kind, body) in trades.items():
+            box = shown[f"acct:{tid}:0"]
+            assert box["type"] == "position_box" and box["label"].startswith(f"Strategy #{tid} · ")
+            assert box["title"].startswith(f"Strategy #{tid}: ")
+            assert (box["editable"], box["deletable"]) == (False, False)
+            assert (box["close_time"] is None) == (kind == "open")
+        assert [m for m in chart.seen if m["type"] == "markers"][-1]["markers"] == []
+
+        chart.send(type="strategy_ticks", ticks=["Signals", "Drawings"])
+        chart.until("strategy_parts", lambda m: m["ticked"] == ["Drawings", "Signals"])
+        _settle(chart)
+        shown = _program_drawings(chart)
+        assert not any(i.startswith("acct:") for i in shown)
+        assert {i for i in shown if i.startswith("s")} == set(walk.drawings_at(six - 1))
+        markers = [m for m in chart.seen if m["type"] == "markers"][-1]["markers"]
+        assert markers == _expected_markers(walk, six - 1)
+
+        # The switch keeps the ticks; None turns it off
+        chart.send(type="strategy", on=False)
+        chart.until("strategy_switch", lambda m: not m["on"])
+        chart.send(type="strategy", on=True)
+        assert chart.until("strategy_parts", lambda m: True)["ticked"] == ["Drawings", "Signals"]
+        chart.send(type="strategy_ticks", ticks=[])
+        chart.until("strategy_switch", lambda m: not m["on"])
+        chart.send(type="strategy_ticks", ticks=["Drawings", "Signals"])
+        chart.until("strategy_switch", lambda m: m["on"])
+        for socket_ in (chart, page, panel):
+            socket_.close()
+        backtest.stop()
+        kept = json.loads((folder / NAME / "charts.json").read_text())["charts"]["v1"]
+        assert (kept["strategy"], kept["strategy_ticks"]) == (True, ["Drawings", "Signals"])
+
+    def test_a_program_s_charts_are_its_layers(self, make):
+        backtest = make(strategy=MarkedCross, strategy_charts=_CHARTS)
+        panel = Socket(backtest)
+        bid = _create(panel, strategy_on_charts=True)["id"]
+        page = Page(backtest, bid)
+        walk = _walk_of(backtest, bid)
+        six = _NOV3 + 6 * 60 * _MIN
+        page.send(type="goto", to=six)
+        page.state(lambda m: m["clock"] == six - 1)
+        chart = Chart(backtest, f"/s/{bid}/ws?view=v1")
+        parts = chart.until("strategy_parts")["parts"]
+        assert parts == ["Lines", "Marks", "Signals", "Positions"]
+        chart.send(type="strategy_ticks", ticks=["Marks"])
+        chart.until("strategy_parts", lambda m: m["ticked"] == ["Marks"])
+        _settle(chart)
+        shown = {i for i in _program_drawings(chart) if i.startswith("s")}
+        assert shown == set(walk.layer_at("Marks", six - 1)) and shown
+        for socket_ in (chart, page, panel):
+            socket_.close()
+
+    def test_a_page_without_the_key_only_looks(self, make):
+        backtest = make(strategy=QuickLinesCross, key="secret")
+        panel = Socket(backtest, key="secret")
+        bid = _create(panel, strategy_on_charts=True)["id"]
+        _walk_of(backtest, bid)
+        chart = Chart(backtest, f"/s/{bid}/ws?view=v1")  # no key
+        chart.until("strategy_parts")
+        chart.send(type="strategy_ticks", ticks=["Signals"])
+        time.sleep(1.0)
+        assert backtest._open[bid].replay.feeds["v1"].strategy_ticks is None
+        for socket_ in (chart, panel):
+            socket_.close()
+
+
+class TestItsSettings:
+    def test_they_are_checked_when_the_backtest_is_made(self):
+        venue = Venue(_rows(_NOV3, _NOV3 + 60 * _MIN))
+        with pytest.raises(ValueError, match="belong to a strategy"):
+            ManualBacktest(venue, strategy_config=_ACCOUNT)
+        with pytest.raises(TypeError, match="strategy_config must be a SimulateConfig"):
+            ManualBacktest(venue, QuickLinesCross, strategy_config={"initial_balance": 1})
+        with pytest.raises(TypeError, match="strategy_stepper must be a function"):
+            ManualBacktest(venue, QuickLinesCross, strategy_stepper="attach_stepper")
+        with pytest.raises(ValueError, match="'Positions' is a part of every strategy's menu"):
+            ManualBacktest(venue, QuickLinesCross, strategy_charts={"Positions": lambda s, c: 0})
+        with pytest.raises(TypeError, match=r"strategy_charts\['Z'\] must be a function"):
+            ManualBacktest(venue, QuickLinesCross, strategy_charts={"Z": "attach"})
+        with pytest.raises(TypeError, match="strategy_charts must be a dict"):
+            ManualBacktest(venue, QuickLinesCross, strategy_charts=[])
