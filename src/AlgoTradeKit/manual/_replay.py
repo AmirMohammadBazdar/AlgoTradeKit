@@ -47,6 +47,12 @@ one scenario's trades on every chart instead of the trades' lines — each trade
 closed by the replay's time as a position box from its entry to its last exit,
 each still open running to the newest candle — as the backtest's what-if worker
 (``WhatIfWorker``) works them out, when the replay pauses.  A picture too.
+
+Your closed trades (v1.4.0): each chart's «POSITIONS» menu — None, Ticked or All —
+draws the trades closed by the replay's time as «As traded» does; the History
+tab's ticks say which are «Ticked».  The strategy's parts (v1.4.0): its switch's
+menu ticks which of its drawings' layers, its signals and its own account's
+positions a chart shows, as far as the walk has gone.
 """
 
 from __future__ import annotations
@@ -63,7 +69,9 @@ from functools import partial
 from typing import Any
 
 from ..data._utils import TIMEFRAME_MS, normalize_timeframe
-from ..simulate import ORDER_MARKET
+from ..simulate import ORDER_MARKET, SimulateConfig
+from ..simulate._report import _build_trade_markers
+from ..visual import Chart
 from ..visual.indicator_renderer import draw_trade_group
 from ._charts import (
     DAY,
@@ -78,7 +86,7 @@ from ._charts import (
 from ._journal import JOURNAL_FILE, Saver, read_json, read_lines, write_json
 from ._server import ChartView, page_channel
 from ._session import TICKS_VENUE
-from ._strategy import StrategyWalk
+from ._strategy import POSITIONS, SIGNALS, WALKING, StrategyWalk
 from ._trading import (
     changes_from,
     chart_atr,
@@ -109,6 +117,8 @@ CHARTS_FILE = "charts.json"
 CHARTS_FORMAT = 1
 #: What a page without the key is told when it asks for a change.
 LOOK_ONLY = "This page only looks: open it with its key."
+#: A chart's «POSITIONS» menu (v1.4.0): which of your closed trades it draws.
+POSITIONS_MODES = ("none", "ticked", "all")
 #: The page's requests that change the backtest (a page without the key may not).
 _EDITS = frozenset(
     {
@@ -130,6 +140,7 @@ _EDITS = frozenset(
         "close",
         "cancel",
         "whatif_show",
+        "tick",
     }
 )
 _DRAWING_MESSAGES = ("drawing_updated", "drawing_deleted", "drawing_lock_changed")
@@ -191,6 +202,10 @@ class Replay:
         # scenario the charts show — its trades as the worker last sent them
         self.whatif: Any = None
         self._whatif_payload: dict | None = None
+        # Your closed trades the History tab ticks (v1.4.0): what «Ticked» draws
+        self.ticked: set[int] = set()
+        # The strategy's positions as last drawn, by trade: (its state, its drawings)
+        self._account_drawn: dict[int, tuple] = {}
 
     # ------------------------------------------------------------------
     # Made, started, stopped (any thread but the replay's own)
@@ -216,11 +231,17 @@ class Replay:
                 if _drawing_ok(drawing):
                     feed.add_drawing(drawing)
             feed.strategy_on = spec.get("strategy") is True
+            ticks = spec.get("strategy_ticks")
+            if isinstance(ticks, list) and all(isinstance(t, str) for t in ticks):
+                feed.strategy_ticks = list(ticks)
+            if spec.get("positions") in POSITIONS_MODES:
+                feed.positions = spec["positions"]
             self.feeds[vid] = feed
         if not self.feeds:
             feed = self._new_feed("v1", "1m")
             feed.rebuild(self.candles, clock, forming)
             self.feeds["v1"] = feed
+        self.ticked = {int(t) for t in doc.get("ticked") or () if _ticket_ok(t)}
         numbers = [_view_number(v) for v in self.feeds]
         self.next_view = max([int(doc.get("next") or 1), *[n + 1 for n in numbers]])
         known = set(self.feeds)
@@ -402,6 +423,8 @@ class Replay:
             self._trade(kind, message, reply)
         elif kind == "whatif_show":
             self._whatif_show(message.get("scenario"))
+        elif kind == "tick":
+            self._tick_trades(message)
         else:
             return
         self._state()
@@ -462,12 +485,15 @@ class Replay:
                 self._put_lines(feed, self._lines, lines)
             self._lines = lines
         trades = session.trades
-        mark = (len(trades), trades[-1].close_time if trades else None)
+        mark = (len(trades), trades[-1].close_time if trades else None, sorted(self.ticked))
         if mark != self._trades_sent:
             self._trades_sent = mark
             self.owner._server.send(
-                page_channel(self.bid), {"type": "history", "trades": history_rows(trades)}
+                page_channel(self.bid),
+                {"type": "history", "trades": history_rows(trades), "ticked": sorted(self.ticked)},
             )
+        for feed in self.feeds.values():
+            self._put_positions(feed)
         count = session._journal_count
         if count != self._journal_sent:
             self._journal_sent = count
@@ -518,15 +544,59 @@ class Replay:
     # ------------------------------------------------------------------
 
     def _start_walk(self) -> None:
-        session = self.session
+        session, owner = self.session, self.owner
+        self._account_drawn = {}
         self.walk = StrategyWalk(
-            self.owner.strategy,
+            owner.strategy,
             self.candles.frame,
             session.start_ms,
             session.end_ms,
             progress=self._walk_progress,
+            config=self._strategy_account(),
+            stepper_hook=getattr(owner, "strategy_stepper", None),
+            charts=getattr(owner, "strategy_charts", None),
         )
         self.walk.start()
+
+    def _strategy_account(self) -> SimulateConfig:
+        """The strategy's own account (v1.4.0): the program's ``strategy_config``,
+        else this backtest's balance, costs, leverage and symbol at 1 % risk a trade."""
+        given = getattr(self.owner, "strategy_config", None)
+        if given is not None:
+            return given
+        settings = self.session.settings
+        info = settings["symbol_info"]
+        return SimulateConfig(
+            initial_balance=settings["balance"],
+            symbol=settings["symbol"],
+            exchange_type="metatrader" if settings["venue"] == "metatrader" else "exchange",
+            leverage=settings["leverage"],
+            spread=settings["spread"],
+            commission_type=settings["commission_type"],
+            commission=settings["commission"],
+            contract_size=info["contract_size"],
+            volume_min=info["volume_min"],
+            volume_step=info["volume_step"],
+            position_sizing="risk_percent",
+            risk_per_trade=1.0,
+            config_id=f"{self.session.name}: the strategy",
+        )
+
+    def _parts(self) -> list[str]:
+        """What a chart may show of the strategy: its drawings' layers, its signals
+        and its account's positions (none without a walk)."""
+        walk = self.walk
+        if walk is None:
+            return []
+        return [*walk.layers, SIGNALS, *([POSITIONS] if walk.config is not None else [])]
+
+    def _parts_shown(self, feed: ChartFeed) -> set[str]:
+        """The parts *feed* shows: none with its switch off, else the ticked ones."""
+        if not feed.strategy_on:
+            return set()
+        parts = self._parts()
+        ticks = feed.strategy_ticks
+        return set(parts) if ticks is None else {p for p in parts if p in ticks}
 
     def _walk_progress(self, walk: StrategyWalk) -> None:
         """The walk's thread: its progress in the panel, its news to this thread."""
@@ -542,6 +612,7 @@ class Replay:
             walk, self.walk = self.walk, None
             walk.stop(wait=0)
             self.owner._walk_ended(walk)
+            self._account_drawn = {}
         clock = self.session.clock
         for feed in self.feeds.values():
             self._show_strategy(feed, clock, whole=True)
@@ -556,52 +627,36 @@ class Replay:
     def _show_strategy(
         self, feed: ChartFeed, clock: int, *, whole: bool = False, send: bool = True
     ) -> None:
-        """A chart's strategy at *clock* (Q7.1 a): its drawings as they stood after the
-        last candle of its timeframe that closed at or before *clock*, and the signals
-        whose candle had closed, as markers; nothing with the chart's switch off.
-        *send* false: a whole init follows, which carries the drawings (the markers
-        are sent after it)."""
+        """A chart's strategy at *clock* (Q7.1 a): the parts its switch ticks — its
+        drawings' layers as they stood after the last candle of its timeframe that
+        closed at or before *clock*, its signals whose candle had closed, as markers,
+        and its account's positions — as far as the walk has gone (v1.4.0); nothing
+        with the chart's switch off.  *send* false: a whole init follows, which
+        carries the drawings (the markers are sent after it)."""
         walk = self.walk
-        on = feed.strategy_on and walk is not None and walk.ready
+        parts = self._parts_shown(feed)
+        on = bool(parts) and walk is not None and walk.ready
+        at = min(clock, walk.walked_to) if on else clock  # never past the walk
         bars = feed.chart._bars
         first = bars[0]["time"] if bars else None
-        count = (walk.count_at(clock), first) if on else None
+        count = (walk.count_at(at), first, tuple(sorted(parts))) if on else None
         if not whole and count == feed.strategy_count:
             return
         feed.strategy_count = count
-        drawings = (
-            {sid: _strategy_drawing(sid, d) for sid, d in walk.drawings_at(clock).items()}
-            if on
-            else {}
-        )
-        chart, old = feed.chart, feed.strategy_shown
-        out: list[dict] = []
-        shown, chart._shown = chart._shown, False  # sent below, the cache refreshed once
-        try:
-            for sid in old.keys() - drawings.keys():
-                chart.remove_drawing(sid)
-                out.append({"type": "remove_drawing", "id": sid})
-            for sid, drawing in drawings.items():
-                was = old.get(sid)
-                if was == drawing:
-                    continue
-                if was is not None:
-                    chart.remove_drawing(sid)
-                    out.append({"type": "remove_drawing", "id": sid})
-                made = _Drawn(dict(drawing))
-                chart._add_drawing(made)
-                out.append({"type": "add_drawing", "drawing": made.to_dict()})
-        finally:
-            chart._shown = shown
+        drawings: dict[str, dict] = {}
+        if on:
+            for layer in walk.layers:
+                if layer in parts:
+                    for sid, drawing in walk.layer_at(layer, at).items():
+                        drawings[sid] = _strategy_drawing(sid, drawing)
+            if POSITIONS in parts:
+                drawings.update(self._account_drawings(walk, at))
+        self._swap(feed, feed.strategy_shown, drawings, send)
         feed.strategy_shown = drawings
-        if send and shown and out:
-            for message in out:
-                feed.view.send(message)
-            chart._refresh_init_cache()
         # A marker before the chart's first candle would sit on it: not sent
         markers = (
-            [m for m in map(partial(_marker, feed), walk.markers_at(clock)) if m["time"] >= first]
-            if on and first is not None
+            [m for m in map(partial(_marker, feed), walk.markers_at(at)) if m["time"] >= first]
+            if on and SIGNALS in parts and first is not None
             else []
         )
         if markers != feed.markers_shown or whole:
@@ -609,18 +664,133 @@ class Replay:
             if send:
                 self._send_markers(feed)
 
+    def _swap(
+        self, feed: ChartFeed, old: dict[str, dict], new: dict[str, dict], send: bool
+    ) -> None:
+        """Put *new* on *feed*'s chart in the place of *old* (program drawings by id):
+        only what changed goes, the chart's kept init refreshed once."""
+        chart = feed.chart
+        out: list[dict] = []
+        shown, chart._shown = chart._shown, False  # sent below, the cache refreshed once
+        try:
+            for did in old.keys() - new.keys():
+                chart.remove_drawing(did)
+                out.append({"type": "remove_drawing", "id": did})
+            for did, drawing in new.items():
+                was = old.get(did)
+                if was == drawing:
+                    continue
+                if was is not None:
+                    chart.remove_drawing(did)
+                    out.append({"type": "remove_drawing", "id": did})
+                made = _Drawn(dict(drawing))
+                chart._add_drawing(made)
+                out.append({"type": "add_drawing", "drawing": made.to_dict()})
+        finally:
+            chart._shown = shown
+        if send and shown and out:
+            for message in out:
+                feed.view.send(message)
+            chart._refresh_init_cache()
+
+    def _account_drawings(self, walk: StrategyWalk, at: int) -> dict[str, dict]:
+        """The strategy's own positions at *at*: a closed trade as a backtest's chart
+        draws it, an open one as a box from its entry to the newest candle, each
+        labelled «Strategy #n» (worked out again only when its state changed)."""
+        out: dict[str, dict] = {}
+        drawn = self._account_drawn
+        for tid, state in walk.positions_at(at).items():
+            known = drawn.get(tid)
+            if known is None or known[0] is not state:
+                kind, body = state
+                if kind == "closed":
+                    size = sum(m["size"] for m in body)
+                    net = sum(m["net_pnl"] for m in body)
+                    side, words = body[0]["direction"], f"{net:+,.2f}"
+                    group = {"closed": body}
+                else:
+                    size, side, words = body["size"], body["direction"], "open"
+                    group = {"account": body}
+                title = f"Strategy #{tid}: {side} {size:g} lots, {words}"
+                known = (state, _trade_drawings("acct", tid, group, f"Strategy #{tid}", title))
+                drawn[tid] = known
+            out.update(known[1])
+        return out
+
     def _send_markers(self, feed: ChartFeed) -> None:
         feed.view.send({"type": "markers", "markers": feed.markers_shown})
 
     def _send_switch(self, feed: ChartFeed) -> None:
-        """The chart's «STRATEGY» button: there when the backtest shows its strategy."""
+        """The chart's «STRATEGY» button: there when the backtest shows its strategy;
+        and its menu's parts, ticked as the switch shows them when on (v1.4.0)."""
         feed.view.send(
             {"type": "strategy_switch", "available": self.walk is not None, "on": feed.strategy_on}
         )
+        parts = self._parts()
+        ticks = feed.strategy_ticks
+        ticked = parts if ticks is None else [p for p in parts if p in ticks]
+        feed.view.send({"type": "strategy_parts", "parts": parts, "ticked": ticked})
+
+    # ------------------------------------------------------------------
+    # Your closed trades on the charts (v1.4.0)
+    # ------------------------------------------------------------------
+
+    def _put_positions(self, feed: ChartFeed, *, send: bool = True) -> None:
+        """*feed*'s «POSITIONS»: none, the ticked or all of the trades closed by the
+        replay's time, each as «As traded» draws it — none while the charts show a
+        what-if scenario, whose boxes stand in for them.  A trade still open, part of
+        it closed or not, keeps its lines.  Only what changed is drawn again."""
+        session = self.session
+        mode = feed.positions
+        hidden = mode == "none" or self._whatif_payload is not None
+        trades = session.trades
+        mark = None
+        if not hidden:
+            mark = (
+                mode,
+                len(trades),
+                trades[-1].close_time if trades else None,
+                tuple(p.ticket for p in session.positions),
+                tuple(sorted(self.ticked)) if mode == "ticked" else None,
+            )
+        if mark == feed.positions_mark:
+            return
+        feed.positions_mark = mark
+        wanted: dict[str, dict] = {}
+        if not hidden:
+            still_open = {p.ticket for p in session.positions}
+            slices: dict[int, list] = {}
+            for trade in trades:
+                slices.setdefault(trade.trade_id, []).append(trade)
+            for ticket, group in slices.items():
+                if ticket in still_open or (mode == "ticked" and ticket not in self.ticked):
+                    continue
+                markers = _build_trade_markers(group)
+                wanted.update(_trade_drawings("hist", ticket, {"closed": markers}))
+        self._swap(feed, feed.positions_shown, wanted, send)
+        feed.positions_shown = wanted
+
+    def _send_positions_switch(self, feed: ChartFeed) -> None:
+        feed.view.send({"type": "positions_switch", "mode": feed.positions})
+
+    def _tick_trades(self, message: dict) -> None:
+        """The History tab's ticks: which closed trades «Ticked» draws."""
+        tickets = message.get("tickets")
+        if not isinstance(tickets, list) or not all(_ticket_ok(t) for t in tickets):
+            raise _Refused("Tick which trades? Give their tickets.")
+        chosen = {int(t) for t in tickets}
+        if message.get("on"):
+            self.ticked |= chosen
+        else:
+            self.ticked -= chosen
+        self._make_doc()
+        self._saver.soon()
+        self._trades_changed()
 
     def _strategy_drawing_edited(self, feed: ChartFeed, kind: str, did: str) -> None:
-        """A page moved, locked or deleted a strategy's drawing: it goes back (Q7.2 a,
-        the strategy is a picture; its hooks for chart edits are not called)."""
+        """A page moved, locked or deleted a strategy's drawing, or the box of one of your
+        closed trades: it goes back (Q7.2 a, the strategy is a picture; its hooks for
+        chart edits are not called)."""
         known = next((d for d in feed.chart._drawings if d.id == did), None)
         if known is None:
             return
@@ -817,6 +987,11 @@ class Replay:
                 )
                 return
             session.go_back(back)
+            closed = {trade.trade_id for trade in session.trades}
+            if not self.ticked <= closed:  # what went back never closed
+                self.ticked &= closed
+                self._make_doc()
+                self._saver.soon()
             self._pending, self.waiting = None, None
             self._rebuild_all()
             self._trades_changed()
@@ -996,10 +1171,12 @@ class Replay:
         if self._lines:  # a chart added later: the trades' lines as the others have them
             self._put_lines(feed, {}, self._lines)
         self._put_whatif(feed, send=False)  # and the what-if's boxes (Part 9)
+        self._put_positions(feed, send=False)  # and its closed trades (v1.4.0)
         self._show_strategy(feed, self.session.clock, whole=True, send=False)
         chart._send_init()
         self._send_markers(feed)
         self._send_switch(feed)
+        self._send_positions_switch(feed)
 
     def _add_chart(self, timeframe: Any) -> None:
         timeframe = _timeframe(timeframe)
@@ -1081,6 +1258,25 @@ class Replay:
                 self._send_switch(feed)
                 self._changed()
             return
+        if kind == "strategy_ticks":  # its menu (v1.4.0): which parts it shows
+            ticks = message.get("ticks")
+            if editor and self.walk is not None and isinstance(ticks, list):
+                parts = self._parts()
+                chosen = [p for p in parts if p in ticks]
+                feed.strategy_on = bool(chosen)
+                if chosen:
+                    feed.strategy_ticks = None if len(chosen) == len(parts) else chosen
+                self._show_strategy(feed, self.session.clock, whole=True)
+                self._send_switch(feed)
+                self._changed()
+            return
+        if kind == "positions":  # the chart's «POSITIONS» menu (v1.4.0)
+            if editor and message.get("mode") in POSITIONS_MODES:
+                feed.positions = message["mode"]
+                self._put_positions(feed)
+                self._send_positions_switch(feed)
+                self._changed()
+            return
         if kind == "set_timeframe":
             if not editor:
                 return
@@ -1115,8 +1311,8 @@ class Replay:
                 did = payload.get("id") if isinstance(payload, dict) else message.get("id")
                 if is_trade_line(did) and did in self._lines:
                     self._line_moved(feed, kind, did, message)
-                elif did in feed.strategy_shown:
-                    self._strategy_drawing_edited(feed, kind, did)
+                elif did in feed.strategy_shown or did in feed.positions_shown:
+                    self._strategy_drawing_edited(feed, kind, did)  # a picture: it goes back
                 else:
                     self._drawing(feed, kind, message)
             return
@@ -1167,7 +1363,14 @@ class Replay:
                 if spec.get("timeframe") in TIMEFRAMES:
                     charts[str(vid)] = spec
         rows = doc.get("rows") if _rows_shape(doc.get("rows")) else []
-        return {"charts": charts, "rows": rows, "sizes": doc.get("sizes"), "next": doc.get("next")}
+        ticked = doc.get("ticked") if isinstance(doc.get("ticked"), list) else []
+        return {
+            "charts": charts,
+            "rows": rows,
+            "sizes": doc.get("sizes"),
+            "next": doc.get("next"),
+            "ticked": ticked,
+        }
 
     def _make_doc(self) -> None:
         self._doc = {
@@ -1176,6 +1379,7 @@ class Replay:
             "rows": [list(row) for row in self.rows],
             "sizes": self.sizes,
             "charts": {vid: feed.snapshot() for vid, feed in self.feeds.items()},
+            "ticked": sorted(self.ticked),
         }
 
     def _write_charts(self) -> None:
@@ -1218,11 +1422,22 @@ class Replay:
                 "status": self.status,
                 "waiting": self.waiting is not None,
                 "charts": {vid: feed.counts() for vid, feed in self.feeds.items()},
-                "strategy": self.walk.status() if self.walk is not None else None,
+                "strategy": self._walk_state(),
                 "whatif": self._whatif_state(),
                 **self._account(),
             },
         )
+
+    def _walk_state(self) -> dict | None:
+        """The bar's word on the strategy: walking, ready or where it stopped; while it
+        walks behind the replay, where it is (the charts show it as it stood there)."""
+        walk = self.walk
+        if walk is None:
+            return None
+        state = walk.status()
+        if state["state"] == WALKING and walk.ready and self.session.clock > walk.walked_to:
+            state = dict(state, text=f"walking — at {_minute(walk.walked_to + 1)}")
+        return state
 
     def _whatif_state(self) -> dict | None:
         """The bar's selector: the scenarios, and the one the charts show."""
@@ -1339,6 +1554,62 @@ def _draw_whatif(chart: Any, group: dict) -> None:
         marker["sl_history"] = [state for state in history if state.get("sl") is not None]
         markers.append(marker)
     draw_trade_group(chart, markers)
+
+
+class _Collect:
+    """What drawing a trade puts on a chart, kept instead of drawn: a position box
+    and ``draw_trade_group`` need only these two of a chart (the box is the chart's
+    own method, its defaults included)."""
+
+    def __init__(self) -> None:
+        self.made: list = []
+
+    def _add_drawing(self, drawing: Any) -> None:
+        self.made.append(drawing)
+
+    add_position_box = Chart.add_position_box
+
+
+def _trade_drawings(
+    prefix: str, tid: int, group: dict, label: str | None = None, title: str | None = None
+) -> dict[str, dict]:
+    """One trade's drawings as a chart's program drawings, by id ``<prefix>:<tid>:<n>``:
+    a closed one (``{"closed": markers}``) as a backtest's chart draws it, an open one
+    of the strategy's account (``{"account": position}``) as a box from its entry to
+    the newest candle.  A picture: never dragged or deleted.  *label* goes before
+    the box's own words; *title* shows on pointing at it with the right button."""
+    made = _Collect()
+    if "account" in group:
+        body = group["account"]
+        made.add_position_box(
+            open_time=int(body["open_time"]) // 1000,
+            close_time=None,
+            entry_price=body["entry"],
+            stop_loss=body["stop"],
+            take_profit=body["target"],
+            direction=body["direction"],
+            net_pnl=0.0,
+            trade_id=tid,
+            planned_tp=body["planned"],
+        )
+    else:
+        _draw_whatif(made, group)
+    out: dict[str, dict] = {}
+    for n, drawing in enumerate(made.made):
+        d = dict(drawing.to_dict())
+        d.update(
+            id=f"{prefix}:{tid}:{n}", source="server", editable=False, deletable=False, locked=True
+        )
+        if title is not None:
+            d["title"] = title
+        if label is not None and d.get("type") == "position_box":
+            d["label"] = f"{label} · {d['label']}" if d.get("label") else label
+        out[d["id"]] = d
+    return out
+
+
+def _ticket_ok(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _strategy_drawing(sid: str, drawing: dict) -> dict:
