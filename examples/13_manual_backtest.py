@@ -54,6 +54,9 @@ Under the charts you trade, as on MetaTrader:
   «Close part…» and «Modify…»; every position's and order's lines on every chart, with
   their prices on the axis, which you drag to change them.  A market order or a close
   given while the replay is paused fills at once: the replay plays to the next tick.
+* each chart's POSITIONS menu draws your closed trades as boxes, from the entry to the last
+  exit: None (at first), Ticked — the ones ticked in the toolbox's History, where «Tick all»
+  and «Untick all» sit under the list — or All.  An open position keeps its lines.
 
 With ``--strategy`` the program has a strategy — a textbook moving-average cross that draws
 a line at each crossing and erases it once price takes it out (``MovingAverageLines`` below;
@@ -63,12 +66,17 @@ not one to trade, it is here to show the walk):
   «Strategy: off» button.  On, the backtest walks its strategy each time it opens, as a live
   session would — ``run()`` over the history, then each closed 15m candle — in the background:
   ACTIVITY shows how far, and so does the bar under the page's header;
-* each chart's STRATEGY button shows the strategy's drawings as they stood at the replay's
-  time, on any timeframe, its signals as arrows (point at one for its entry, stop and target)
-  and its exits as small marks with their reason.  They move with the replay; a Go to, forward
-  or back, puts them as they stood then;
-* the strategy is a picture: its drawings cannot be dragged or deleted, and it never trades —
-  you do.  One that raises stops where it raised, and the page says where.
+* each chart's STRATEGY button shows the strategy as it stood at the replay's time, on any
+  timeframe, and its ▾ menu ticks which parts: «Lines», what it draws with ``draw()`` and
+  ``erase()``; «Crosses», a chart of its own (``strategy_charts``) where it marks each cross
+  with a box; «Signals», arrows (point at one for its entry, stop and target) and small marks
+  for its exits; «Positions», its own account's trades — sized at 1 % of the backtest's
+  balance, worked out as a live session would, each box labelled «Strategy #n».  They move
+  with the replay; a Go to, forward or back, puts them as they stood then;
+* the charts show the strategy as far as its walk has gone, so they need not wait for it;
+* the strategy is a picture: its drawings cannot be dragged or deleted, and its account is
+  its own — your account, journal, report and what-if never see it.  One that raises stops
+  where it raised, and the page says where.
 
 The backtests are kept in ``manual_backtests/`` beside this script (or ``--folder``),
 with the candles they share in ``manual_backtests/_data``.  The panel is served on
@@ -107,6 +115,11 @@ class MovingAverageLines(BaseStrategy):
 
     def setup(self, data):
         self.lines = {}  # the lines still standing: key -> (side, price)
+        self.crosses = None  # a chart of its own, once the program hands it one
+
+    def attach_crosses(self, chart):
+        """A chart of its own (``strategy_charts``): a box at each cross from now on."""
+        self.crosses = chart
 
     def generate_signals(self, i, data):
         df = data[self.primary_timeframe]
@@ -121,6 +134,12 @@ class MovingAverageLines(BaseStrategy):
         opened, close = int(df["timestamp"].iat[i]), float(df["close"].iat[i])
         key = f"{side}:{opened}"
         self.lines[key] = (side, price)
+        if self.crosses is not None:  # the cross's candle, on its own chart
+            color = "#26a69a" if side == "buy" else "#ef5350"
+            low, high = float(df["low"].iat[i]), float(df["high"].iat[i])
+            self.crosses.add_box(
+                opened // 1000, high, opened // 1000 + 900, low, color, 0.25, color, side
+            )
         self.draw(
             {
                 "type": "trendline",
@@ -186,8 +205,20 @@ def main() -> None:
     except BrokerError as exc:
         raise SystemExit(f"The venue could not be reached: {exc}") from exc
 
-    strategy = MovingAverageLines if args.strategy else None
-    ManualBacktest(broker, folder=args.folder, port=args.port, strategy=strategy).run()
+    if not args.strategy:
+        ManualBacktest(broker, folder=args.folder, port=args.port).run()
+        return
+    ManualBacktest(
+        broker,
+        MovingAverageLines,
+        # Its own charts, by name: the first gets what draw() and erase() make
+        strategy_charts={
+            "Lines": lambda strategy, chart: None,
+            "Crosses": lambda strategy, chart: strategy.attach_crosses(chart),
+        },
+        folder=args.folder,
+        port=args.port,
+    ).run()
 
 
 if __name__ == "__main__":
